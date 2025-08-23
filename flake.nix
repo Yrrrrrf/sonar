@@ -38,16 +38,6 @@
       # A helper library for fast, cached Rust builds.
       naersk-lib = pkgs.callPackage naersk { };
 
-      # ===================================================================
-      # --- Centralized Dependency Sets ---
-
-      # Dependencies for hardware/embedded development (example for ARM).
-      hardwareDeps = with pkgs; [
-        pkgsCross.armv7l-hf-multiplatform.stdenv.cc
-        openocd
-        gdb
-      ];
-
     in
     {
       # ===================================================================
@@ -87,8 +77,8 @@
         # To build: `nix build`
         # To run: `nix run`
         default = pkgs.rustPlatform.buildRustPackage {
-          pname = "my-rust-project"; # <-- TODO: Change this to your project name
-          version = "0.1.0";
+          pname = "sonar";
+          version = "0.0.5";
 
           src = ./.;
 
