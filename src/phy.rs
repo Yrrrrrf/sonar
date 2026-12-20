@@ -1,60 +1,51 @@
-//! Data-link layer: CRC-checked frames sent as asynchronous serial characters.
+//! The acoustic physical layer: bytes ⇄ audio samples.
 //!
 //! Every byte is sent like a UART character: one start bit (`0`), eight data
-//! bits (least significant first) and one stop bit (`1`). A transmission is:
+//! bits (least significant first) and one stop bit (`1`), modulated by any
+//! [`ModemTrait`]. A transmission is:
 //!
 //! ```text
-//! leader (idle 1s) | characters of the frame (see [`frame`]) | trailer (idle 1s)
+//! leader (idle 1s) | one character per byte | trailer (idle 1s)
 //! ```
 //!
-//! The receiver ([`SonarCodec::decode`]) slides a character-sized window over
-//! the incoming audio, keeps the best-scoring alignment, and then tracks
-//! character boundaries. Decoded bytes go through a [`FrameDecoder`], so only
-//! frames whose CRC matches are returned.
-
-pub mod frame;
-
-pub use frame::{FRAME_OVERHEAD, FrameDecoder, FrameError, MAX_PAYLOAD, SYNC, encode_frame};
+//! The receiver slides a character-sized window over the incoming audio, keeps
+//! the best-scoring alignment, then tracks character boundaries. It recovers a
+//! raw byte stream: delimiting and checking frames is the job of the layer
+//! above, normally [`dtp::datalink::Framer`] (see [`crate::AcousticLink`]).
 
 use dev_utils::{debug, trace};
+use dtp::PhysicalLayer;
 
 use crate::modem::{ModemTrait, bit_bounds};
 
 /// Bits per serial character: start + 8 data + stop.
 pub const BITS_PER_CHARACTER: usize = 10;
-/// Idle (mark) characters sent before a frame so the receiver can settle.
-const LEADER_CHARS: usize = 5;
-/// Idle (mark) characters sent after a frame so the last stop bit is not cut off.
-const TRAILER_CHARS: usize = 2;
+/// Idle (mark) characters sent before the data so the receiver can settle.
+pub const LEADER_CHARS: usize = 5;
+/// Idle (mark) characters sent after the data so the last stop bit is not cut off.
+pub const TRAILER_CHARS: usize = 2;
 /// How far around the expected position (in bits) tracking mode looks.
 const TRACKING_SLACK_BITS: f32 = 0.25;
 /// Width (in bits) of each search step while hunting for a signal.
 const SEARCH_WINDOW_BITS: f32 = 1.5;
 
-/// Turns payloads into audio and audio back into payloads.
-pub trait CodecTrait {
-    /// Encodes one payload (at most [`MAX_PAYLOAD`] bytes) as one transmission.
-    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, FrameError>;
-
-    /// Feeds incoming audio; returns the payloads of every verified frame it
-    /// completes. Call it repeatedly with consecutive chunks of any size.
-    fn decode(&mut self, samples: &[f32]) -> Vec<Vec<u8>>;
-
-    /// Forgets any partial reception (buffered audio is kept).
-    fn reset_state(&mut self);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SonarCodecConfig {
+pub struct SonarPhyConfig {
     /// Minimum character score accepted as signal. Roughly the ratio between
     /// the winning and losing symbol energies, discounted for inconsistent bits.
     pub confidence_threshold: f32,
+    /// Characters a new lock must decode before its bytes are released. A
+    /// lock that breaks earlier is treated as noise: its bytes are dropped and
+    /// the search resumes just after where it began, in case it hid the real
+    /// start of a transmission.
+    pub min_lock_chars: usize,
 }
 
-impl Default for SonarCodecConfig {
+impl Default for SonarPhyConfig {
     fn default() -> Self {
         Self {
             confidence_threshold: 4.0,
+            min_lock_chars: 3,
         }
     }
 }
@@ -67,23 +58,25 @@ struct Character {
     confidence: f32,
 }
 
-pub struct SonarCodec {
+/// Async-serial characters over a [`ModemTrait`]: a [`PhysicalLayer`] whose
+/// symbols are `f32` audio samples at the modem's sample rate.
+pub struct SonarPhy {
     modem: Box<dyn ModemTrait>,
-    config: SonarCodecConfig,
+    config: SonarPhyConfig,
     audio_buffer: Vec<f32>,
     /// Buffer offset where the next search starts (searching) or where the
     /// next character is expected (tracking).
     cursor: usize,
     is_receiving: bool,
-    /// Where the current lock began, while it has not produced a frame yet.
-    /// If such a lock breaks (often a noise burst that resembled a character),
-    /// the search resumes just after this point instead of after the lock.
-    unconfirmed_lock: Option<usize>,
-    frames: FrameDecoder,
+    /// Where the current lock began.
+    lock_start: usize,
+    /// Bytes of a lock that has not reached `min_lock_chars` yet.
+    pending: Vec<u8>,
+    confirmed: bool,
 }
 
-impl SonarCodec {
-    pub fn new(modem: Box<dyn ModemTrait>, config: SonarCodecConfig) -> Self {
+impl SonarPhy {
+    pub fn new(modem: Box<dyn ModemTrait>, config: SonarPhyConfig) -> Self {
         let capacity = modem.sample_rate() as usize;
         Self {
             modem,
@@ -91,8 +84,9 @@ impl SonarCodec {
             audio_buffer: Vec::with_capacity(capacity),
             cursor: 0,
             is_receiving: false,
-            unconfirmed_lock: None,
-            frames: FrameDecoder::new(),
+            lock_start: 0,
+            pending: Vec::new(),
+            confirmed: false,
         }
     }
 
@@ -100,7 +94,11 @@ impl SonarCodec {
         self.modem.as_ref()
     }
 
-    /// Whether the decoder is currently locked onto a signal.
+    pub fn config(&self) -> SonarPhyConfig {
+        self.config
+    }
+
+    /// Whether the receiver is currently locked onto a signal.
     pub fn is_receiving(&self) -> bool {
         self.is_receiving
     }
@@ -110,15 +108,20 @@ impl SonarCodec {
         self.audio_buffer.len()
     }
 
-    /// Number of candidate frames discarded because their CRC did not match.
-    pub fn rejected_frames(&self) -> usize {
-        self.frames.rejected()
+    /// Audio length in seconds of a transmission of `bytes` bytes.
+    pub fn transmission_secs(&self, bytes: usize) -> f32 {
+        let chars = LEADER_CHARS + bytes + TRAILER_CHARS;
+        (chars * BITS_PER_CHARACTER) as f32 / self.modem.baud_rate() as f32
     }
 
-    /// Audio length in seconds of a transmission carrying `payload_len` bytes.
-    pub fn transmission_secs(&self, payload_len: usize) -> f32 {
-        let chars = LEADER_CHARS + payload_len + FRAME_OVERHEAD + TRAILER_CHARS;
-        (chars * BITS_PER_CHARACTER) as f32 / self.modem.baud_rate() as f32
+    /// Forgets any partial reception (buffered audio is kept).
+    pub fn reset(&mut self) {
+        if self.is_receiving {
+            debug!("signal reset");
+        }
+        self.is_receiving = false;
+        self.pending.clear();
+        self.confirmed = false;
     }
 
     fn samples_per_character(&self) -> usize {
@@ -224,26 +227,29 @@ impl SonarCodec {
     }
 }
 
-impl CodecTrait for SonarCodec {
-    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, FrameError> {
-        let frame = encode_frame(payload)?;
+impl PhysicalLayer for SonarPhy {
+    type Symbol = f32;
+
+    /// One burst: leader, a character per byte, trailer.
+    fn transmit(&mut self, bytes: &[u8]) -> Vec<f32> {
         let idle = |chars: usize| std::iter::repeat_n(true, chars * BITS_PER_CHARACTER);
         let mut bits: Vec<bool> = idle(LEADER_CHARS).collect();
-        for byte in frame {
+        for &byte in bytes {
             bits.push(false);
             bits.extend((0..8).map(|i| (byte >> i) & 1 == 1));
             bits.push(true);
         }
         bits.extend(idle(TRAILER_CHARS));
-        Ok(self.modem.modulate(&bits))
+        self.modem.modulate(&bits)
     }
 
-    fn decode(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+    /// Feeds audio (any chunk size); returns the bytes recovered so far.
+    fn receive(&mut self, samples: &[f32]) -> Vec<u8> {
         self.audio_buffer.extend_from_slice(samples);
         let samples_per_char = self.samples_per_character();
         let slack = self.bits_to_samples(TRACKING_SLACK_BITS);
         let search_width = self.bits_to_samples(SEARCH_WINDOW_BITS);
-        let mut payloads = Vec::new();
+        let mut bytes = Vec::new();
 
         loop {
             let (from, width) = if self.is_receiving {
@@ -261,54 +267,49 @@ impl CodecTrait for SonarCodec {
                     if !self.is_receiving {
                         debug!("signal detected (confidence {:.2})", c.confidence);
                         self.is_receiving = true;
-                        self.unconfirmed_lock = Some(c.start);
+                        self.lock_start = c.start;
+                        self.confirmed = false;
                     }
                     trace!("byte 0x{:02X} (confidence {:.2})", c.byte, c.confidence);
-                    let completed = self.frames.push(c.byte);
-                    if !completed.is_empty() {
-                        self.unconfirmed_lock = None;
+                    if self.confirmed {
+                        bytes.push(c.byte);
+                    } else {
+                        self.pending.push(c.byte);
+                        if self.pending.len() >= self.config.min_lock_chars {
+                            self.confirmed = true;
+                            bytes.append(&mut self.pending);
+                        }
                     }
-                    payloads.extend(completed);
                     self.cursor = c.start + samples_per_char;
                 }
                 _ if self.is_receiving => {
-                    // Lost the character grid. Rescan in wide search mode: from just
-                    // after where the lock began if it never produced a frame (it may
-                    // have been noise hiding the real start), else from here.
+                    // Lost the character grid; rescan in wide search mode.
                     debug!("signal lost");
                     self.is_receiving = false;
-                    self.frames.reset();
-                    self.cursor = match self.unconfirmed_lock.take() {
-                        Some(start) => start + self.bits_to_samples(1.0),
-                        None => from,
+                    self.cursor = if self.confirmed {
+                        from
+                    } else {
+                        // Too short to trust: maybe noise that hid the real start.
+                        self.pending.clear();
+                        self.lock_start + self.bits_to_samples(1.0)
                     };
+                    self.confirmed = false;
                 }
                 _ => self.cursor = from + width,
             }
         }
 
         // Drop audio that no future search can reach.
-        let keep_from = match (self.is_receiving, self.unconfirmed_lock) {
-            (true, Some(start)) => start.min(self.cursor.saturating_sub(slack)),
-            (true, None) => self.cursor.saturating_sub(slack),
+        let keep_from = match (self.is_receiving, self.confirmed) {
+            (true, false) => self.lock_start.min(self.cursor.saturating_sub(slack)),
+            (true, true) => self.cursor.saturating_sub(slack),
             (false, _) => self.cursor,
         };
         let consumed = keep_from.min(self.audio_buffer.len());
         self.audio_buffer.drain(..consumed);
         self.cursor -= consumed;
-        if let Some(start) = &mut self.unconfirmed_lock {
-            *start -= consumed;
-        }
+        self.lock_start = self.lock_start.saturating_sub(consumed);
 
-        payloads
-    }
-
-    fn reset_state(&mut self) {
-        if self.is_receiving {
-            debug!("signal reset");
-        }
-        self.is_receiving = false;
-        self.unconfirmed_lock = None;
-        self.frames.reset();
+        bytes
     }
 }

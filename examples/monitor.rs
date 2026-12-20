@@ -8,7 +8,7 @@ use std::error::Error;
 use std::thread;
 use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::traits::StreamTrait;
 use sonar::audio::{self, capture::AudioCapture, signal::SignalMonitor};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -16,8 +16,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let config = audio::stream_config(&device, true, Some(48_000))?;
     println!(
         "monitoring {} @ {} Hz (Ctrl+C to stop)\n",
-        device.name()?,
-        config.sample_rate.0
+        audio::device_name(&device),
+        config.sample_rate
     );
 
     let capture = AudioCapture::with_config(device, config);

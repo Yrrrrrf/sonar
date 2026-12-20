@@ -4,7 +4,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait};
-use cpal::{SampleFormat, SampleRate, StreamConfig};
+use cpal::{SampleFormat, StreamConfig};
 use dev_utils::{format::*, read_input};
 
 pub mod capture;
@@ -33,7 +33,7 @@ pub fn stream_config(
             .filter(|r| r.sample_format() == SampleFormat::F32)
     };
     let contains = |r: &&cpal::SupportedStreamConfigRange, rate: u32| {
-        (r.min_sample_rate().0..=r.max_sample_rate().0).contains(&rate)
+        (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate)
     };
 
     let default_rate = if input {
@@ -41,7 +41,7 @@ pub fn stream_config(
     } else {
         device.default_output_config()
     }
-    .map(|c| c.sample_rate().0)
+    .map(|c| c.sample_rate())
     .ok();
 
     for rate in [preferred_rate, default_rate, Some(48_000)]
@@ -49,14 +49,22 @@ pub fn stream_config(
         .flatten()
     {
         if let Some(range) = f32_ranges().find(|r| contains(r, rate)) {
-            return Ok((*range).with_sample_rate(SampleRate(rate)).config());
+            return Ok((*range).with_sample_rate(rate).config());
         }
     }
     let range = f32_ranges()
         .next()
         .ok_or("device supports no f32 stream configuration")?;
-    let rate = 48_000u32.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
-    Ok((*range).with_sample_rate(SampleRate(rate)).config())
+    let rate = 48_000u32.clamp(range.min_sample_rate(), range.max_sample_rate());
+    Ok((*range).with_sample_rate(rate).config())
+}
+
+/// Human-readable name of `device` (empty if the backend cannot describe it).
+pub fn device_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_default()
 }
 
 pub fn list_audio_devices() -> Result<(), Box<dyn Error>> {
@@ -65,13 +73,13 @@ pub fn list_audio_devices() -> Result<(), Box<dyn Error>> {
     println!("Input devices:");
     let input_devices = host.input_devices()?;
     for (i, device) in input_devices.enumerate() {
-        println!("{}: {}", i, device.name()?);
+        println!("{}: {}", i, device_name(&device));
     }
 
     println!("Output devices:");
     let output_devices = host.output_devices()?;
     for (i, device) in output_devices.enumerate() {
-        println!("{}: {}", i, device.name()?);
+        println!("{}: {}", i, device_name(&device));
     }
 
     Ok(())
@@ -100,7 +108,7 @@ pub fn select_device(input: bool) -> Result<cpal::Device, Box<dyn Error>> {
         println!(
             "{}. {}",
             idx.to_string().color(GREEN),
-            device.name().unwrap_or_default().color(WHITE)
+            device_name(device).color(WHITE)
         );
     }
 

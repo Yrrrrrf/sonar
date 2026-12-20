@@ -1,6 +1,6 @@
 [package]
 name = "sonar"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2024"
 description = "Simple data transfer protocol using audio signals"
 authors = ["Yrrrrrf"]
@@ -8,10 +8,10 @@ documentation = "http://docs.rs/sonar"
 repository = "https://github.com/Yrrrrrf/sonar"
 license = "MIT"
 exclude = [
-    "resources/", # some svg, logs and other resources
-    "docs/",
-    "scripts/",   # just harness
-    "justfile",
+  "resources/", # some svg, logs and other resources
+  "docs/",
+  "scripts/",   # just harness
+  "justfile",
 ]
 
 # add optimizations for the dependencies
@@ -24,7 +24,6 @@ opt-level = 3
 opt-level = 3
 
 [dependencies]
+dtp = "0.1.0"       # protocol layers (framing, fragments, ARQ)
 dev_utils = "0.1.4" # logging + terminal formatting
-cpal = "0.16.0"     # audio input/output
-bytes = "1.10.1"    # payload buffers for the layer containers
-crc = "3.3.0"       # CRC-16 frame check
+cpal = "0.18.2"     # audio input/output

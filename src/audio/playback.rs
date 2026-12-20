@@ -14,7 +14,7 @@ pub struct AudioPlayback {
 impl std::fmt::Debug for AudioPlayback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioPlayback")
-            .field("device", &self.device.name().unwrap_or_default())
+            .field("device", &super::device_name(&self.device))
             .field("config", &self.config)
             .finish()
     }
@@ -36,7 +36,7 @@ impl AudioPlayback {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.config.sample_rate.0
+        self.config.sample_rate
     }
 
     /// Builds a stream that plays `samples` once, then silence. The samples
@@ -56,7 +56,7 @@ impl AudioPlayback {
         let samples = Arc::new(samples.to_vec());
         let mut clock = 0usize;
         let stream = self.device.build_output_stream(
-            &self.config,
+            self.config,
             move |data: &mut [f32], _: &_| {
                 for frame in data.chunks_mut(channels) {
                     let value = samples.get(clock).map_or(0.0, |s| s * volume);

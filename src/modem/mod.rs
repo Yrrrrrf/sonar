@@ -3,7 +3,7 @@
 //! A modem knows nothing about bytes or framing. It only maps a bit stream onto
 //! a waveform ([`ModemTrait::modulate`]) and, given one bit's worth of audio,
 //! reports how strongly each symbol is present ([`ModemTrait::analyze_bit`]).
-//! Byte framing and synchronisation live in [`crate::stack::datalink`].
+//! Character synchronisation lives in [`crate::phy`]; framing comes from [`dtp`].
 
 pub mod bpsk;
 pub mod fsk;
@@ -50,7 +50,7 @@ pub trait ModemTrait: Send {
 
     /// Naive demodulation: slices the samples on the ideal bit grid starting at
     /// sample 0. Useful for tests; real receivers should use
-    /// [`crate::stack::datalink::SonarCodec`], which searches for alignment.
+    /// [`crate::phy::SonarPhy`], which searches for alignment.
     fn demodulate(&self, samples: &[f32]) -> Vec<bool> {
         bit_bounds(self.samples_per_bit())
             .take_while(|&(_, end)| end <= samples.len())

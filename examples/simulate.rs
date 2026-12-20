@@ -10,8 +10,9 @@
 use std::error::Error;
 
 use dev_utils::format::{GREEN, RED, Style, Stylize};
+use sonar::acoustic_link;
 use sonar::modem::{BPSK, FSK, ModemTrait, SAMPLE_RATE};
-use sonar::stack::datalink::{CodecTrait, SonarCodec, SonarCodecConfig};
+use sonar::phy::SonarPhyConfig;
 
 type MakeModem = fn() -> Box<dyn ModemTrait>;
 
@@ -25,9 +26,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("BPSK", || Box::new(BPSK::default())),
     ];
     for (name, make) in modems {
-        let codec = || SonarCodec::new(make(), SonarCodecConfig::default());
+        let link = || acoustic_link(make(), SonarPhyConfig::default());
         let mut audio = vec![0.0; SAMPLE_RATE as usize]; // 1 s of silence
-        audio.extend(codec().encode(message.as_bytes())?.iter().map(|s| s * 0.5));
+        audio.extend(link().send(message.as_bytes())?.iter().map(|s| s * 0.5));
         audio.extend(vec![0.0; SAMPLE_RATE as usize / 2]);
         let mut rng = 0x9E37_79B9_7F4A_7C15u64;
         for s in &mut audio {
@@ -37,10 +38,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             *s += noise * ((rng >> 40) as f32 / (1u64 << 23) as f32 - 1.0);
         }
 
-        let mut rx = codec();
+        let mut rx = link();
         let received: Vec<_> = audio
             .chunks(SAMPLE_RATE as usize / 100)
-            .flat_map(|chunk| rx.decode(chunk))
+            .flat_map(|chunk| rx.receive(chunk))
             .collect();
 
         let ok = received.iter().any(|p| p == message.as_bytes());
@@ -57,7 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .iter()
                 .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect::<Vec<_>>(),
-            rx.rejected_frames(),
+            rx.layer().rejected(),
         );
     }
     Ok(())

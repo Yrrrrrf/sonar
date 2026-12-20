@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::traits::StreamTrait;
 use dev_utils::{
     app_dt,
     dlog::*,
@@ -21,15 +21,17 @@ use dev_utils::{
     read_input,
 };
 use sonar::audio::{self, capture::AudioCapture, playback::AudioPlayback};
+use sonar::dtp::datalink::MAX_PAYLOAD;
 use sonar::modem::{BAUD_RATE, FSK};
-use sonar::stack::datalink::{CodecTrait, MAX_PAYLOAD, SonarCodec, SonarCodecConfig};
+use sonar::phy::SonarPhyConfig;
+use sonar::{AcousticLink, acoustic_link};
 
 const FREQ_SPACE: f32 = 1_200.0; // bit 0
 const FREQ_MARK: f32 = 2_400.0; // bit 1
 
-fn codec(sample_rate: u32) -> SonarCodec {
+fn link(sample_rate: u32) -> AcousticLink {
     let modem = FSK::new(sample_rate, FREQ_SPACE, FREQ_MARK, BAUD_RATE);
-    SonarCodec::new(Box::new(modem), SonarCodecConfig::default())
+    acoustic_link(Box::new(modem), SonarPhyConfig::default())
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -64,27 +66,35 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn open_playback() -> Result<AudioPlayback, Box<dyn Error>> {
     let device = audio::select_device(false)?;
     let config = audio::stream_config(&device, false, Some(48_000))?;
-    info!("output: {} @ {} Hz", device.name()?, config.sample_rate.0);
+    info!(
+        "output: {} @ {} Hz",
+        audio::device_name(&device),
+        config.sample_rate
+    );
     Ok(AudioPlayback::with_config(device, config))
 }
 
 fn open_capture() -> Result<AudioCapture, Box<dyn Error>> {
     let device = audio::select_device(true)?;
     let config = audio::stream_config(&device, true, Some(48_000))?;
-    info!("input: {} @ {} Hz", device.name()?, config.sample_rate.0);
+    info!(
+        "input: {} @ {} Hz",
+        audio::device_name(&device),
+        config.sample_rate
+    );
     Ok(AudioCapture::with_config(device, config))
 }
 
 /// Reads lines and transmits each one; an empty line quits.
 fn transmit_loop(playback: AudioPlayback) -> Result<(), Box<dyn Error>> {
-    let codec = codec(playback.sample_rate());
+    let mut link = link(playback.sample_rate());
     loop {
         let message = read_input::<String>(Some("Message (empty to quit): "))?;
         if message.is_empty() {
             return Ok(());
         }
         let bytes = &message.as_bytes()[..message.len().min(MAX_PAYLOAD)];
-        let samples = codec.encode(bytes)?;
+        let samples = link.send(bytes)?;
         let secs = samples.len() as f32 / playback.sample_rate() as f32;
         info!("transmitting {} bytes ({secs:.2} s)", bytes.len());
         let stream = playback.transmit(&samples)?;
@@ -96,7 +106,7 @@ fn transmit_loop(playback: AudioPlayback) -> Result<(), Box<dyn Error>> {
 
 /// Prints every frame received, until `stop` is set (or forever).
 fn listen(capture: AudioCapture, stop: Option<Arc<AtomicBool>>) -> Result<(), Box<dyn Error>> {
-    let mut codec = codec(capture.sample_rate());
+    let mut link = link(capture.sample_rate());
     let stream = capture.start_listening()?;
     stream.play()?;
     info!("listening... (Ctrl+C to stop)");
@@ -106,7 +116,7 @@ fn listen(capture: AudioCapture, stop: Option<Arc<AtomicBool>>) -> Result<(), Bo
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        for payload in codec.decode(&samples) {
+        for payload in link.receive(&samples) {
             let text = String::from_utf8_lossy(&payload);
             info!("{} {}", "received:".color(GREEN), text.color(CYAN));
         }

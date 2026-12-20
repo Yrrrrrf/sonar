@@ -6,9 +6,9 @@
 
 use std::error::Error;
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::HostTrait;
 use dev_utils::format::{BLUE, Style, Stylize};
-use sonar::audio::stream_config;
+use sonar::audio::{self, stream_config};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let host = cpal::default_host();
@@ -21,12 +21,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             host.output_devices()?
         };
         for (i, device) in devices.enumerate() {
-            let name = device.name().unwrap_or_else(|_| "<unnamed>".into());
+            let name = audio::device_name(&device);
             match stream_config(&device, input, Some(48_000)) {
-                Ok(c) => println!(
-                    "{i:>3}. {name}  ({} ch @ {} Hz)",
-                    c.channels, c.sample_rate.0
-                ),
+                Ok(c) => println!("{i:>3}. {name}  ({} ch @ {} Hz)", c.channels, c.sample_rate),
                 Err(e) => println!("{i:>3}. {name}  (unusable: {e})"),
             }
         }

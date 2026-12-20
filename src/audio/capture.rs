@@ -15,7 +15,7 @@ pub struct AudioCapture {
 impl std::fmt::Debug for AudioCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AudioCapture")
-            .field("device", &self.device.name().unwrap_or_default())
+            .field("device", &super::device_name(&self.device))
             .field("config", &self.config)
             .finish()
     }
@@ -41,7 +41,7 @@ impl AudioCapture {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.config.sample_rate.0
+        self.config.sample_rate
     }
 
     /// Builds the input stream. Call `play()` on it to start recording; the
@@ -52,7 +52,7 @@ impl AudioCapture {
         let samples = Arc::clone(&self.samples);
         let channels = usize::from(self.config.channels.max(1));
         let stream = self.device.build_input_stream(
-            &self.config,
+            self.config,
             move |data: &[f32], _: &_| {
                 let mut buf = samples.lock().unwrap_or_else(|e| e.into_inner());
                 buf.extend(

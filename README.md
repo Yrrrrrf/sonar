@@ -29,16 +29,28 @@ cargo install sonar
 
 ```rust
 use sonar::modem::FSK;
-use sonar::stack::datalink::{CodecTrait, SonarCodec, SonarCodecConfig};
+use sonar::phy::SonarPhyConfig;
 
-let codec = || SonarCodec::new(Box::new(FSK::default()), SonarCodecConfig::default());
-let audio = codec().encode(b"hello")?;          // f32 samples at 48 kHz
-assert_eq!(codec().decode(&audio), vec![b"hello".to_vec()]);
+let link = || sonar::acoustic_link(Box::new(FSK::default()), SonarPhyConfig::default());
+let audio = link().send(b"hello")?;              // f32 samples at 48 kHz
+assert_eq!(link().receive(&audio), [&b"hello"[..]]);
 ```
 
-Each transmission is one CRC-16-checked frame (up to 255 bytes) sent as UART-style
-characters over FSK (default: 300 baud, 1200/2400 Hz) or differential BPSK. Feed
-`decode` audio in chunks of any size; it returns only frames whose CRC matches.
+Sonar is the **physical layer** of a [dtp](https://github.com/Yrrrrrf/dtp) stack (re-exported
+as `sonar::dtp`): it turns bytes into UART-style characters over FSK (default: 300 baud,
+1200/2400 Hz) or differential BPSK, and finds and tracks them in incoming audio. Everything
+above that comes from dtp: `AcousticLink` is dtp's CRC-16 `Framer` (up to 255 bytes per frame)
+on top of `SonarPhy`, and dtp's `Fragmenter` and `StopAndWait` add larger messages and
+reliable delivery. Feed `receive` audio in chunks of any size; it returns only frames whose
+CRC matches.
+
+```text
+dtp:   Fragmenter → StopAndWait → Framer (sync · len · payload · CRC)
+sonar:                            SonarPhy (start · 8 bits · stop) → FSK/BPSK → audio
+```
+
+> Development uses dtp from `../dtp` (path dependency); publishing sonar needs that dtp
+> version on crates.io first.
 
 ## Examples
 
