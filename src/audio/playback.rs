@@ -1,11 +1,14 @@
 // src/audio/playback.rs
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::{error::Error, sync::Arc};
+use std::error::Error;
+use std::sync::Arc;
 
+use cpal::traits::{DeviceTrait, HostTrait};
+
+/// Plays mono sample buffers on an output device.
 pub struct AudioPlayback {
-    pub config: cpal::StreamConfig, // Device configuration
-    pub device: cpal::Device,       // The physical output device (speakers)
+    pub device: cpal::Device,
+    pub config: cpal::StreamConfig,
 }
 
 impl std::fmt::Debug for AudioPlayback {
@@ -18,93 +21,50 @@ impl std::fmt::Debug for AudioPlayback {
 }
 
 impl AudioPlayback {
-    /// Creates a new AudioPlayback with the default output device.
+    /// Uses the default output device at the default rate.
     pub fn new() -> Result<Self, Box<dyn Error>> {
-        let host = cpal::default_host();
-        let device = host
+        let device = cpal::default_host()
             .default_output_device()
-            .ok_or("No default output device available")?;
-        Self::new_with_device(device)
+            .ok_or("no default output device available")?;
+        let config = super::stream_config(&device, false, None)?;
+        Ok(Self::with_config(device, config))
     }
 
-    /// Creates a new AudioPlayback with a specific output device.
-    pub fn new_with_device(device: cpal::Device) -> Result<Self, Box<dyn Error>> {
-        let config = device.default_output_config()?.config();
-        Ok(Self { device, config })
+    /// Uses `device` with an explicit stream configuration.
+    pub fn with_config(device: cpal::Device, config: cpal::StreamConfig) -> Self {
+        Self { device, config }
     }
 
-    /// Plays the given audio samples with a specific volume.
-    ///
-    /// # Arguments
-    /// * `samples` - A slice of f32 audio samples to be played.
-    /// * `volume` - A volume multiplier (e.g., 1.0 for full volume).
+    pub fn sample_rate(&self) -> u32 {
+        self.config.sample_rate.0
+    }
+
+    /// Builds a stream that plays `samples` once, then silence. The samples
+    /// must be generated at [`Self::sample_rate`]. Call `play()` on the stream
+    /// and keep it alive for the duration of the audio.
+    pub fn transmit(&self, samples: &[f32]) -> Result<cpal::Stream, Box<dyn Error>> {
+        self.transmit_with_volume(samples, 1.0)
+    }
+
+    /// Like [`Self::transmit`], scaling every sample by `volume`.
     pub fn transmit_with_volume(
         &self,
         samples: &[f32],
         volume: f32,
     ) -> Result<cpal::Stream, Box<dyn Error>> {
-        let channels = self.config.channels as usize;
-        // The samples are already modulated, so we just wrap them for the audio thread.
-        let samples_arc = Arc::new(samples.to_vec());
-
-        self.build_output_stream(samples_arc, channels, volume)
-    }
-
-    // UPDATED METHOD: Now takes config as an argument.
-    pub fn transmit(
-        &self,
-        config: &cpal::StreamConfig,
-        samples: &[f32],
-    ) -> Result<cpal::Stream, Box<dyn Error>> {
-        let channels = config.channels as usize;
-        let samples_arc = Arc::new(samples.to_vec());
-        let mut sample_clock = 0;
-
-        let stream = self.device.build_output_stream(
-            config, // Use the provided config
-            move |data: &mut [f32], _: &_| {
-                for frame in data.chunks_mut(channels) {
-                    let sample_value = *samples_arc.get(sample_clock).unwrap_or(&0.0);
-                    for sample in frame.iter_mut() {
-                        *sample = sample_value;
-                    }
-                    sample_clock += 1;
-                }
-            },
-            |err| eprintln!("Error in output stream: {}", err),
-            None,
-        )?;
-        Ok(stream)
-    }
-
-    // Private helper method to build the cpal output stream.
-    fn build_output_stream(
-        &self,
-        samples: Arc<Vec<f32>>,
-        channels: usize,
-        volume: f32,
-    ) -> Result<cpal::Stream, Box<dyn Error>> {
-        let mut sample_clock = 0;
-
+        let channels = usize::from(self.config.channels.max(1));
+        let samples = Arc::new(samples.to_vec());
+        let mut clock = 0usize;
         let stream = self.device.build_output_stream(
             &self.config,
             move |data: &mut [f32], _: &_| {
                 for frame in data.chunks_mut(channels) {
-                    let sample_value = if sample_clock < samples.len() {
-                        samples[sample_clock] * volume // Apply volume
-                    } else {
-                        0.0 // Output silence when samples are finished
-                    };
-
-                    // Write the same sample to all channels
-                    for sample in frame.iter_mut() {
-                        *sample = sample_value;
-                    }
-
-                    sample_clock += 1;
+                    let value = samples.get(clock).map_or(0.0, |s| s * volume);
+                    frame.fill(value);
+                    clock += 1;
                 }
             },
-            |err| eprintln!("Error in output stream: {}", err),
+            |err| eprintln!("output stream error: {err}"),
             None,
         )?;
         Ok(stream)

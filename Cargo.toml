@@ -8,44 +8,23 @@ documentation = "http://docs.rs/sonar"
 repository = "https://github.com/Yrrrrrf/sonar"
 license = "MIT"
 exclude = [
-    "resources/",  # some svg, logs and other resources
-    "docs/",  # some svg, logs and other resources
+    "resources/", # some svg, logs and other resources
+    "docs/",
+    "scripts/",   # just harness
+    "justfile",
 ]
 
 # add optimizations for the dependencies
 [profile.release]
-lto = true          # link-time optimization (LTO)
-opt-level = 3       # optimization level
-# codegen-units = 16   # number of threads to use for codegen
+lto = true    # link-time optimization (LTO)
+opt-level = 3
 
+# the decoder runs heavy DSP loops; keep tests fast
+[profile.test]
+opt-level = 3
 
 [dependencies]
-# DEV DEPS
-# dev_utils = { path = "../dev_utils/dev_utils/" }  # local crate (dev-utils)
-dev_utils = "0.1.4"  # local crate (dev-utils)
-
-# DATA TRANSFER PROTOCOL dependencies
-cpal = "0.16.0"  # code for audio input/output
-ctrlc = "3.4.7"  # handling Ctrl+C
-# rustfft = "6.2.0"  # FFT (Fast Fourier Transform)
-bytes = { version = "1.10.1", features = ["serde"] }  # Efficient byte handling
-lazy_static = "1.5.0"
-
-# clap = { version = "4.5.30", features = ["derive"], optional = true}  # command line arguments
-clap = { version = "4.5.40", features = ["derive"]}  # command line arguments
-
-# TESTING DEPENDENCIES
-rand = "0.9.1"  # random number generation
-crc = "3.3.0"
-tokio = "1.45.1"
-
-[dev-dependencies]
-criterion = "0.6.0"  # benchmarking
-
-
-[features]
-# cli = ["clap"]  # Enables CLI-specific functionality
-
-full = [
-    # "cli",
-]  # complete production features
+dev_utils = "0.1.4" # logging + terminal formatting
+cpal = "0.16.0"     # audio input/output
+bytes = "1.10.1"    # payload buffers for the layer containers
+crc = "3.3.0"       # CRC-16 frame check

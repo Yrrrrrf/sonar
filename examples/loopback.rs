@@ -1,133 +1,115 @@
-// C:\...\sonar\examples\loopback.rs
+//! Acoustic modem over real speakers and microphones.
+//!
+//! Run it on two machines (one TX, one RX), or pick "both" to transmit and
+//! listen on the same machine.
+//!
+//! ```text
+//! cargo run --release --example loopback
+//! ```
 
 use std::error::Error;
-use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use dev_utils::{
     app_dt,
     dlog::*,
-    format::{Style, Stylize},
+    format::{CYAN, GREEN, Style, Stylize, YELLOW},
     read_input,
 };
 use sonar::audio::{self, capture::AudioCapture, playback::AudioPlayback};
-use sonar::modem::fsk::FSK;
-use sonar::stack::datalink::{CodecTrait, SonarCodec, SonarCodecConfig};
+use sonar::modem::{BAUD_RATE, FSK};
+use sonar::stack::datalink::{CodecTrait, MAX_PAYLOAD, SonarCodec, SonarCodecConfig};
 
-// --- Constants ---
-const BAUD_RATE: u32 = 300;
-// Note: Confidence is not just SNR anymore. It's scaled by signal strength.
-// A higher value may be needed. Start with a low value like 10.0 and tune up.
-const CONFIDENCE_THRESHOLD: f32 = 4.0;
-const FREQ_SPACE: f32 = 1200.0; // Bit '0'
-const FREQ_MARK: f32 = 2400.0;  // Bit '1'
+const FREQ_SPACE: f32 = 1_200.0; // bit 0
+const FREQ_MARK: f32 = 2_400.0; // bit 1
+
+fn codec(sample_rate: u32) -> SonarCodec {
+    let modem = FSK::new(sample_rate, FREQ_SPACE, FREQ_MARK, BAUD_RATE);
+    SonarCodec::new(Box::new(modem), SonarCodecConfig::default())
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     app_dt!(file!());
     set_max_level(Level::Info);
     println!(
         "{}",
-        "Sonar Acoustic Modem Test".style(Style::Bold).color(dev_utils::format::YELLOW)
+        "Sonar acoustic modem".style(Style::Bold).color(YELLOW)
     );
-    println!("Choose the role for this computer:");
-    println!("  1. Transmit a message (TX)");
-    println!("  2. Listen for a message (RX)");
-    let choice = read_input::<u32>(Some("Enter your choice (1 or 2): "))?;
-    match choice {
-        1 => run_sender()?,
-        2 => run_listener()?,
-        _ => error!("Invalid choice. Please run the script again and select 1 or 2."),
-    }
-    Ok(())
-}
-
-fn run_sender() -> Result<(), Box<dyn Error>> {
-    info!("Starting in TRANSMIT mode.");
-    let device = audio::select_device(false)?;
-    info!("Selected output device: {}", device.name()?);
-
-    let supported_config = device.supported_output_configs()?.next().ok_or("No supported output config")?.with_max_sample_rate();
-    let sample_rate = supported_config.sample_rate().0;
-    let config = supported_config.config();
-    info!("Using sample rate: {} Hz", sample_rate);
-
-    let fsk_modem = Box::new(FSK::new(sample_rate, FREQ_SPACE, FREQ_MARK, sample_rate / BAUD_RATE));
-    let codec_config = SonarCodecConfig { sample_rate, baud_rate: BAUD_RATE, confidence_threshold: CONFIDENCE_THRESHOLD };
-    let codec = SonarCodec::new(fsk_modem, codec_config);
-    let playback = AudioPlayback::new_with_device(device)?;
-
-    let mut message = read_input::<String>(Some("Enter message (press Enter to transmit): "))?;
-    message.push('\n');
-    info!("Preparing to send message...");
-
-    let audio_samples = codec.encode(message.as_bytes())?;
-    let duration_secs = audio_samples.len() as f32 / sample_rate as f32;
-    info!("Estimated transmission time: {:.2} seconds.", duration_secs);
-
-    let stream = playback.transmit(&config, &audio_samples)?;
-    stream.play()?;
-    thread::sleep(Duration::from_secs_f32(duration_secs + 0.5));
-    info!("{}", "Transmission complete.".color(dev_utils::format::GREEN));
-    Ok(())
-}
-
-fn run_listener() -> Result<(), Box<dyn Error>> {
-    info!("Starting in LISTEN mode.");
-    let device = audio::select_device(true)?;
-    info!("Selected input device: {}", device.name()?);
-
-    let supported_config = device.supported_input_configs()?.next().ok_or("No supported input config")?.with_max_sample_rate();
-    let sample_rate = supported_config.sample_rate().0;
-    let config = supported_config.config();
-    info!("Using sample rate: {} Hz", sample_rate);
-
-    let fsk_modem = Box::new(FSK::new(sample_rate, FREQ_SPACE, FREQ_MARK, sample_rate / BAUD_RATE));
-    let codec_config = SonarCodecConfig { sample_rate, baud_rate: BAUD_RATE, confidence_threshold: CONFIDENCE_THRESHOLD };
-    let mut codec = SonarCodec::new(fsk_modem, codec_config);
-    let capture = AudioCapture::new_with_device(device)?;
-
-    let stream = capture.start_listening(&config)?;
-    stream.play()?;
-    info!("Listening for incoming signals... Press Ctrl+C to stop.");
-    info!("Using confidence threshold: {}", CONFIDENCE_THRESHOLD);
-
-    let mut message_buffer: Vec<u8> = Vec::new();
-    let mut last_char_time = Instant::now();
-    const RECEPTION_TIMEOUT: Duration = Duration::from_secs(2);
-
-    loop {
-        if last_char_time.elapsed() > RECEPTION_TIMEOUT {
-            codec.reset_state();
+    println!("  1. Transmit (TX)\n  2. Listen (RX)\n  3. Both on this machine");
+    match read_input::<u32>(Some("Choice: "))? {
+        1 => transmit_loop(open_playback()?),
+        2 => listen(open_capture()?, None),
+        3 => {
+            let capture = open_capture()?;
+            let playback = open_playback()?;
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&done);
+            let tx = thread::spawn(move || {
+                let result = transmit_loop(playback).map_err(|e| e.to_string());
+                flag.store(true, Ordering::SeqCst);
+                result
+            });
+            listen(capture, Some(done))?;
+            tx.join().map_err(|_| "transmitter panicked")??;
+            Ok(())
         }
+        _ => Err("invalid choice: pick 1, 2 or 3".into()),
+    }
+}
 
+fn open_playback() -> Result<AudioPlayback, Box<dyn Error>> {
+    let device = audio::select_device(false)?;
+    let config = audio::stream_config(&device, false, Some(48_000))?;
+    info!("output: {} @ {} Hz", device.name()?, config.sample_rate.0);
+    Ok(AudioPlayback::with_config(device, config))
+}
+
+fn open_capture() -> Result<AudioCapture, Box<dyn Error>> {
+    let device = audio::select_device(true)?;
+    let config = audio::stream_config(&device, true, Some(48_000))?;
+    info!("input: {} @ {} Hz", device.name()?, config.sample_rate.0);
+    Ok(AudioCapture::with_config(device, config))
+}
+
+/// Reads lines and transmits each one; an empty line quits.
+fn transmit_loop(playback: AudioPlayback) -> Result<(), Box<dyn Error>> {
+    let codec = codec(playback.sample_rate());
+    loop {
+        let message = read_input::<String>(Some("Message (empty to quit): "))?;
+        if message.is_empty() {
+            return Ok(());
+        }
+        let bytes = &message.as_bytes()[..message.len().min(MAX_PAYLOAD)];
+        let samples = codec.encode(bytes)?;
+        let secs = samples.len() as f32 / playback.sample_rate() as f32;
+        info!("transmitting {} bytes ({secs:.2} s)", bytes.len());
+        let stream = playback.transmit(&samples)?;
+        stream.play()?;
+        thread::sleep(Duration::from_secs_f32(secs + 0.3));
+        info!("{}", "sent".color(GREEN));
+    }
+}
+
+/// Prints every frame received, until `stop` is set (or forever).
+fn listen(capture: AudioCapture, stop: Option<Arc<AtomicBool>>) -> Result<(), Box<dyn Error>> {
+    let mut codec = codec(capture.sample_rate());
+    let stream = capture.start_listening()?;
+    stream.play()?;
+    info!("listening... (Ctrl+C to stop)");
+    while !stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
         let samples = capture.get_samples();
         if samples.is_empty() {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-
-        if let Ok(Some(bytes)) = codec.decode(&samples) {
-            last_char_time = Instant::now();
-            for byte in bytes {
-                if byte == b'\n' {
-                    if !message_buffer.is_empty() {
-                        if let Ok(message) = String::from_utf8(message_buffer.clone()) {
-                            println!();
-                            info!("{}", "--- MESSAGE RECEIVED ---".style(Style::Bold).color(dev_utils::format::GREEN));
-                            println!("{}", message);
-                            println!();
-                        }
-                    }
-                    message_buffer.clear();
-                } else {
-                    message_buffer.push(byte);
-                    let char_to_print = (byte as char).to_string();
-                    print!("{}", char_to_print.color(dev_utils::format::CYAN));
-                    std::io::stdout().flush()?;
-                }
-            }
+        for payload in codec.decode(&samples) {
+            let text = String::from_utf8_lossy(&payload);
+            info!("{} {}", "received:".color(GREEN), text.color(CYAN));
         }
     }
+    Ok(())
 }

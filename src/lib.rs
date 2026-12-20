@@ -1,37 +1,21 @@
-// * Some of the most useful dis-allows (to silence most of the clippy warnings)
-#![allow(unused)]
+//! # Sonar
+//!
+//! Data transfer over sound: speakers and microphones as a modem.
+//!
+//! - [`modem`]: bits ⇄ audio samples ([`modem::FSK`], [`modem::BPSK`]).
+//! - [`stack::datalink`]: payloads ⇄ CRC-checked frames ⇄ serial characters,
+//!   with a receiver that finds and tracks the signal ([`stack::datalink::SonarCodec`]).
+//! - [`audio`]: playback/capture through `cpal`, and a terminal signal meter.
+//!
+//! ```
+//! use sonar::modem::FSK;
+//! use sonar::stack::datalink::{CodecTrait, SonarCodec, SonarCodecConfig};
+//!
+//! let codec = || SonarCodec::new(Box::new(FSK::default()), SonarCodecConfig::default());
+//! let audio = codec().encode(b"hello").unwrap();
+//! assert_eq!(codec().decode(&audio), vec![b"hello".to_vec()]);
+//! ```
 
 pub mod audio;
 pub mod modem;
 pub mod stack;
-
-// pub use modem::frame::{
-//     Frame,
-
-// };
-// pub use modem::segment::Segment;
-
-// #[cfg(feature = "cli")]
-
-// #[cfg(feature = "cli")]
-// fn start_cli() {
-//     println!("CLI mode enabled");
-// }
-
-// #[cfg(not(feature = "cli"))]
-// fn start_cli() {
-//     println!("CLI feature is not enabled.");
-// }
-
-// fn main() {
-//     start_cli();
-// }
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn some_test() {
-        assert_eq!((2_i32.pow(3)) - 4, 4);
-    }
-}

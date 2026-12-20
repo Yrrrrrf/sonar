@@ -25,18 +25,47 @@ We're building a modular system with different sound encoding techniques (like F
 cargo install sonar
 ```
 
+## Usage
+
+```rust
+use sonar::modem::FSK;
+use sonar::stack::datalink::{CodecTrait, SonarCodec, SonarCodecConfig};
+
+let codec = || SonarCodec::new(Box::new(FSK::default()), SonarCodecConfig::default());
+let audio = codec().encode(b"hello")?;          // f32 samples at 48 kHz
+assert_eq!(codec().decode(&audio), vec![b"hello".to_vec()]);
+```
+
+Each transmission is one CRC-16-checked frame (up to 255 bytes) sent as UART-style
+characters over FSK (default: 300 baud, 1200/2400 Hz) or differential BPSK. Feed
+`decode` audio in chunks of any size; it returns only frames whose CRC matches.
+
 ## Examples
 
-You can find more detailed examples in the [`examples/`](./examples/) directory:
+| Example    | What it does                                                         |
+| ---------- | -------------------------------------------------------------------- |
+| `simulate` | Offline channel with noise; no audio hardware needed                 |
+| `loopback` | Send/receive over real speakers and microphones (TX, RX, or both)    |
+| `monitor`  | Live input level meter                                               |
+| `devices`  | List audio devices and the stream config sonar would use             |
 
-*   **`main_tester.rs`**: Demonstrates the conceptual data structures for organizing information (Frames, Packets, Segments).
-    ```bash
-    cargo run --example main_tester
-    ```
-*   **`test.rs`**: Includes various smaller tests for different components like FSK configurations.
-    ```bash
-    cargo run --example test
-    ```
+```bash
+just run                      # pick an example (inline gum choose; fzf if gum is missing)
+just run simulate -- "hi" 0.4 # message, noise amplitude
+```
+
+## Development
+
+Recipes live in [`justfile`](./justfile) and [`scripts/`](./scripts/) (`nix develop` provides
+just, nushell, gum, fzf and cargo-llvm-cov). `just` lists them; `just menu` picks one.
+
+| Recipe                         | Does                                                       |
+| ------------------------------ | ---------------------------------------------------------- |
+| `just test [filter]`           | Unit, integration and doc tests                            |
+| `just check`                   | `fmt` → `lint` (clippy, `-D warnings`) → `types` → `audit` (unused deps) → `health` (docs) |
+| `just ci`                      | `test`, then `check`                                       |
+| `just build` / `just preview`  | CI, then release examples + docs / open the docs           |
+| `just prepare` / `just cycle`  | `cargo clean` + fetch / prepare, then build                |
 
 ## License
 

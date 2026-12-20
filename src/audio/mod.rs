@@ -1,16 +1,65 @@
-// src/audio/mod.rs
+//! Audio I/O on top of `cpal`, plus terminal helpers for signal meters.
+
+use std::error::Error;
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::{SampleFormat, SampleRate, StreamConfig};
 use dev_utils::{format::*, read_input};
-use std::{error::Error, time::Duration};
 
-// * mod.rs
 pub mod capture;
-pub mod config;
 pub mod playback;
 pub mod signal;
 
-pub fn list_audio_devices() -> Result<(), Box<dyn std::error::Error>> {
+/// Picks an `f32` stream configuration for `device`.
+///
+/// With `preferred_rate`, the first `f32` config range containing that rate is
+/// used at that rate. Otherwise (or if none contains it) the device's default
+/// rate is used when it supports `f32`, falling back to the first `f32` range
+/// at the rate closest to 48 kHz. Fails if the device has no `f32` support.
+pub fn stream_config(
+    device: &cpal::Device,
+    input: bool,
+    preferred_rate: Option<u32>,
+) -> Result<StreamConfig, Box<dyn Error>> {
+    let ranges: Vec<_> = if input {
+        device.supported_input_configs()?.collect()
+    } else {
+        device.supported_output_configs()?.collect()
+    };
+    let f32_ranges = || {
+        ranges
+            .iter()
+            .filter(|r| r.sample_format() == SampleFormat::F32)
+    };
+    let contains = |r: &&cpal::SupportedStreamConfigRange, rate: u32| {
+        (r.min_sample_rate().0..=r.max_sample_rate().0).contains(&rate)
+    };
+
+    let default_rate = if input {
+        device.default_input_config()
+    } else {
+        device.default_output_config()
+    }
+    .map(|c| c.sample_rate().0)
+    .ok();
+
+    for rate in [preferred_rate, default_rate, Some(48_000)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(range) = f32_ranges().find(|r| contains(r, rate)) {
+            return Ok((*range).with_sample_rate(SampleRate(rate)).config());
+        }
+    }
+    let range = f32_ranges()
+        .next()
+        .ok_or("device supports no f32 stream configuration")?;
+    let rate = 48_000u32.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
+    Ok((*range).with_sample_rate(SampleRate(rate)).config())
+}
+
+pub fn list_audio_devices() -> Result<(), Box<dyn Error>> {
     let host = cpal::default_host();
 
     println!("Input devices:");
@@ -30,7 +79,7 @@ pub fn list_audio_devices() -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn select_device(input: bool) -> Result<cpal::Device, Box<dyn Error>> {
     let host = cpal::default_host();
-    let mut devices = if input {
+    let devices = if input {
         host.input_devices()?
     } else {
         host.output_devices()?

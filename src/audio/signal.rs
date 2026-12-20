@@ -85,7 +85,7 @@ impl SignalMonitor {
         print!("\x1B[2K"); // Clear the current line
         print!("\x1B[1G"); // Move cursor to the beginning of the line
 
-        let live_indicator = "●".color(if self.samples_count % 2 == 0 {
+        let live_indicator = "●".color(if self.samples_count.is_multiple_of(2) {
             GREEN
         } else {
             YELLOW
@@ -94,7 +94,7 @@ impl SignalMonitor {
         let current_value_str = format_signal_value(max_sample);
         let peak_value_str = format_signal_value(self.peak_value);
 
-        println!(
+        print!(
             "{} {} {} {} │ Peak: {}",
             format_time(self.start_time.elapsed()),
             live_indicator,
@@ -102,5 +102,6 @@ impl SignalMonitor {
             current_value_str,
             peak_value_str
         );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
     }
 }

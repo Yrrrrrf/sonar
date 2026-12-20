@@ -1,194 +1,314 @@
-// C:\...\sonar\src\stack\datalink\mod.rs
+//! Data-link layer: CRC-checked frames sent as asynchronous serial characters.
+//!
+//! Every byte is sent like a UART character: one start bit (`0`), eight data
+//! bits (least significant first) and one stop bit (`1`). A transmission is:
+//!
+//! ```text
+//! leader (idle 1s) | characters of the frame (see [`frame`]) | trailer (idle 1s)
+//! ```
+//!
+//! The receiver ([`SonarCodec::decode`]) slides a character-sized window over
+//! the incoming audio, keeps the best-scoring alignment, and then tracks
+//! character boundaries. Decoded bytes go through a [`FrameDecoder`], so only
+//! frames whose CRC matches are returned.
 
-use crate::modem::ModemTrait;
-use dev_utils::{debug, info, trace, warn};
-use std::error::Error;
+pub mod frame;
 
-const BITS_PER_CHARACTER: usize = 10;
-const LEADER_TONE_CHARS: usize = 5;
+pub use frame::{FRAME_OVERHEAD, FrameDecoder, FrameError, MAX_PAYLOAD, SYNC, encode_frame};
 
+use dev_utils::{debug, trace};
+
+use crate::modem::{ModemTrait, bit_bounds};
+
+/// Bits per serial character: start + 8 data + stop.
+pub const BITS_PER_CHARACTER: usize = 10;
+/// Idle (mark) characters sent before a frame so the receiver can settle.
+const LEADER_CHARS: usize = 5;
+/// Idle (mark) characters sent after a frame so the last stop bit is not cut off.
+const TRAILER_CHARS: usize = 2;
+/// How far around the expected position (in bits) tracking mode looks.
+const TRACKING_SLACK_BITS: f32 = 0.25;
+/// Width (in bits) of each search step while hunting for a signal.
+const SEARCH_WINDOW_BITS: f32 = 1.5;
+
+/// Turns payloads into audio and audio back into payloads.
 pub trait CodecTrait {
-    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, Box<dyn Error>>;
-    fn decode(&mut self, samples: &[f32]) -> Result<Option<Vec<u8>>, Box<dyn Error>>;
+    /// Encodes one payload (at most [`MAX_PAYLOAD`] bytes) as one transmission.
+    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, FrameError>;
+
+    /// Feeds incoming audio; returns the payloads of every verified frame it
+    /// completes. Call it repeatedly with consecutive chunks of any size.
+    fn decode(&mut self, samples: &[f32]) -> Vec<Vec<u8>>;
+
+    /// Forgets any partial reception (buffered audio is kept).
     fn reset_state(&mut self);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SonarCodecConfig {
+    /// Minimum character score accepted as signal. Roughly the ratio between
+    /// the winning and losing symbol energies, discounted for inconsistent bits.
+    pub confidence_threshold: f32,
+}
+
+impl Default for SonarCodecConfig {
+    fn default() -> Self {
+        Self {
+            confidence_threshold: 4.0,
+        }
+    }
+}
+
+/// A character found in the audio.
+#[derive(Debug, Clone, Copy)]
+struct Character {
+    start: usize,
+    byte: u8,
+    confidence: f32,
 }
 
 pub struct SonarCodec {
     modem: Box<dyn ModemTrait>,
     config: SonarCodecConfig,
     audio_buffer: Vec<f32>,
+    /// Buffer offset where the next search starts (searching) or where the
+    /// next character is expected (tracking).
+    cursor: usize,
     is_receiving: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SonarCodecConfig {
-    pub sample_rate: u32,
-    pub baud_rate: u32,
-    pub confidence_threshold: f32,
+    /// Where the current lock began, while it has not produced a frame yet.
+    /// If such a lock breaks (often a noise burst that resembled a character),
+    /// the search resumes just after this point instead of after the lock.
+    unconfirmed_lock: Option<usize>,
+    frames: FrameDecoder,
 }
 
 impl SonarCodec {
     pub fn new(modem: Box<dyn ModemTrait>, config: SonarCodecConfig) -> Self {
+        let capacity = modem.sample_rate() as usize;
         Self {
             modem,
             config,
-            audio_buffer: Vec::with_capacity((config.sample_rate * 2) as usize),
+            audio_buffer: Vec::with_capacity(capacity),
+            cursor: 0,
             is_receiving: false,
+            unconfirmed_lock: None,
+            frames: FrameDecoder::new(),
         }
     }
 
-    fn samples_per_bit(&self) -> f32 {
-        self.config.sample_rate as f32 / self.config.baud_rate as f32
+    pub fn modem(&self) -> &dyn ModemTrait {
+        self.modem.as_ref()
+    }
+
+    /// Whether the decoder is currently locked onto a signal.
+    pub fn is_receiving(&self) -> bool {
+        self.is_receiving
+    }
+
+    /// Number of samples received but not yet consumed.
+    pub fn buffered_samples(&self) -> usize {
+        self.audio_buffer.len()
+    }
+
+    /// Number of candidate frames discarded because their CRC did not match.
+    pub fn rejected_frames(&self) -> usize {
+        self.frames.rejected()
+    }
+
+    /// Audio length in seconds of a transmission carrying `payload_len` bytes.
+    pub fn transmission_secs(&self, payload_len: usize) -> f32 {
+        let chars = LEADER_CHARS + payload_len + FRAME_OVERHEAD + TRAILER_CHARS;
+        (chars * BITS_PER_CHARACTER) as f32 / self.modem.baud_rate() as f32
     }
 
     fn samples_per_character(&self) -> usize {
-        (self.samples_per_bit() * BITS_PER_CHARACTER as f32).round() as usize
+        (self.modem.samples_per_bit() * BITS_PER_CHARACTER as f32).round() as usize
     }
 
-    fn analyze_character_frame(&self, frame_samples: &[f32]) -> (f32, u8) {
-        let samples_per_bit = self.samples_per_bit();
+    fn bits_to_samples(&self, bits: f32) -> usize {
+        (self.modem.samples_per_bit() * bits).round() as usize
+    }
+
+    /// Scores the character that would start at `start`, if it is well formed.
+    fn analyze_character(&self, start: usize) -> Option<Character> {
+        let frame = &self.audio_buffer[start..start + self.samples_per_character()];
+        let bounds: Vec<_> = bit_bounds(self.modem.samples_per_bit())
+            .take(BITS_PER_CHARACTER)
+            .collect();
+        let measure = |i: usize| {
+            let (s, e) = bounds[i];
+            self.modem.analyze_bit(&frame[s..e.min(frame.len())])
+        };
+
+        // Cheap rejection first: a start bit (space) and a stop bit (mark).
+        let first = measure(0);
+        if first.0 >= first.1 {
+            return None;
+        }
+        let last = measure(BITS_PER_CHARACTER - 1);
+        if last.0 <= last.1 {
+            return None;
+        }
+
         let mut bits = [false; BITS_PER_CHARACTER];
-        let mut signals = [0.0; BITS_PER_CHARACTER];
-        let mut noises = [0.0; BITS_PER_CHARACTER];
-
-        let mut current_pos_f32: f32 = 0.0;
+        let mut signal = [0.0f32; BITS_PER_CHARACTER];
+        let mut noise = [0.0f32; BITS_PER_CHARACTER];
         for i in 0..BITS_PER_CHARACTER {
-            let start = current_pos_f32.round() as usize;
-            let end = (current_pos_f32 + samples_per_bit).round() as usize;
-            current_pos_f32 += samples_per_bit;
-
-            if end > frame_samples.len() { return (0.0, 0); }
-
-            if let Ok((mark_energy, space_energy)) = self.modem.analyze_bit(&frame_samples[start..end]) {
-                if mark_energy > space_energy {
-                    bits[i] = true;
-                    signals[i] = mark_energy;
-                    noises[i] = space_energy;
-                } else {
-                    bits[i] = false;
-                    signals[i] = space_energy;
-                    noises[i] = mark_energy;
-                }
+            let (mark, space) = match i {
+                0 => first,
+                i if i == BITS_PER_CHARACTER - 1 => last,
+                i => measure(i),
+            };
+            bits[i] = mark > space;
+            (signal[i], noise[i]) = if bits[i] {
+                (mark, space)
             } else {
-                return (0.0, 0);
+                (space, mark)
+            };
+        }
+
+        // Bits of the same symbol should arrive with similar energy.
+        let mean = |want: bool| {
+            let (sum, n) = (0..BITS_PER_CHARACTER)
+                .filter(|&i| bits[i] == want)
+                .fold((0.0, 0), |(s, n), i| (s + signal[i], n + 1));
+            sum / n as f32
+        };
+        let (mean_mark, mean_space) = (mean(true), mean(false));
+        let divergence = (0..BITS_PER_CHARACTER)
+            .map(|i| {
+                let expected = if bits[i] { mean_mark } else { mean_space };
+                (signal[i] - expected).abs() / (expected + f32::EPSILON)
+            })
+            .sum::<f32>()
+            / BITS_PER_CHARACTER as f32;
+
+        let snr = signal.iter().sum::<f32>() / (noise.iter().sum::<f32>() + f32::EPSILON);
+        let byte = (0..8).fold(0u8, |acc, i| acc | (u8::from(bits[i + 1]) << i));
+        Some(Character {
+            start,
+            byte,
+            confidence: snr * (1.0 - divergence).max(0.0),
+        })
+    }
+
+    /// Best character starting in `from .. from + width`. Scans on a coarse
+    /// grid first, then refines around the best coarse hit.
+    ///
+    /// With `expected` (tracking mode), candidates are ranked by confidence
+    /// discounted by up to half for their distance from the expected start, so
+    /// noise cannot make the character grid random-walk away from the signal.
+    fn best_character(
+        &self,
+        from: usize,
+        width: usize,
+        expected: Option<usize>,
+    ) -> Option<Character> {
+        let step = (self.modem.search_step().round() as usize).max(1);
+        let score = |c: &Character| match expected {
+            Some(e) => {
+                let off = c.start.abs_diff(e) as f32 / (width as f32 / 2.0).max(1.0);
+                c.confidence * (1.0 - 0.5 * off.min(1.0))
             }
-        }
-
-        if bits[0] || !bits[BITS_PER_CHARACTER - 1] { return (0.0, 0); }
-
-        let mut avg_mark_signal = 0.0;
-        let mut mark_count = 0;
-        let mut avg_space_signal = 0.0;
-        let mut space_count = 0;
-
-        for i in 0..BITS_PER_CHARACTER {
-            if bits[i] { avg_mark_signal += signals[i]; mark_count += 1; } 
-            else { avg_space_signal += signals[i]; space_count += 1; }
-        }
-
-        if mark_count > 0 { avg_mark_signal /= mark_count as f32; }
-        if space_count > 0 { avg_space_signal /= space_count as f32; }
-
-        let mut total_divergence = 0.0;
-        for i in 0..BITS_PER_CHARACTER {
-            let avg_for_bit = if bits[i] { avg_mark_signal } else { avg_space_signal };
-            total_divergence += (signals[i] - avg_for_bit).abs() / (avg_for_bit + f32::EPSILON);
-        }
-        let normalized_divergence = total_divergence / BITS_PER_CHARACTER as f32;
-
-        let total_signal: f32 = signals.iter().sum();
-        let total_noise: f32 = noises.iter().sum();
-        let snr = total_signal / (total_noise + f32::EPSILON);
-        let confidence = snr * (1.0 - normalized_divergence).max(0.0);
-        
-        let mut byte = 0u8;
-        for i in 0..8 { if bits[i + 1] { byte |= 1 << i; } }
-        
-        (confidence, byte)
+            None => c.confidence,
+        };
+        let best_of = |positions: &mut dyn Iterator<Item = usize>| {
+            positions
+                .filter_map(|p| self.analyze_character(p))
+                .max_by(|a, b| score(a).total_cmp(&score(b)))
+        };
+        let coarse = best_of(&mut (from..from + width).step_by(step))?;
+        let lo = coarse.start.saturating_sub(step).max(from);
+        let hi = (coarse.start + step).min(from + width - 1);
+        best_of(&mut (lo..=hi))
     }
 }
 
 impl CodecTrait for SonarCodec {
-    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, Box<dyn Error>> {
-        let mut bitstream = Vec::new();
-        for _ in 0..(LEADER_TONE_CHARS * BITS_PER_CHARACTER) { bitstream.push(true); }
-        for &byte in payload {
-            bitstream.push(false);
-            for i in 0..8 { bitstream.push((byte >> i) & 1 == 1); }
-            bitstream.push(true);
+    fn encode(&self, payload: &[u8]) -> Result<Vec<f32>, FrameError> {
+        let frame = encode_frame(payload)?;
+        let idle = |chars: usize| std::iter::repeat_n(true, chars * BITS_PER_CHARACTER);
+        let mut bits: Vec<bool> = idle(LEADER_CHARS).collect();
+        for byte in frame {
+            bits.push(false);
+            bits.extend((0..8).map(|i| (byte >> i) & 1 == 1));
+            bits.push(true);
         }
-        self.modem.modulate(&bitstream)
+        bits.extend(idle(TRAILER_CHARS));
+        Ok(self.modem.modulate(&bits))
     }
 
-    fn decode(&mut self, samples: &[f32]) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    fn decode(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
         self.audio_buffer.extend_from_slice(samples);
         let samples_per_char = self.samples_per_character();
-        let mut found_bytes = Vec::new();
-        
-        let mut current_search_offset = 0;
+        let slack = self.bits_to_samples(TRACKING_SLACK_BITS);
+        let search_width = self.bits_to_samples(SEARCH_WINDOW_BITS);
+        let mut payloads = Vec::new();
 
         loop {
-            let search_window_size = if self.is_receiving {
-                // TRACKING MODE: Narrow search around the expected position
-                (self.samples_per_bit() * 0.5).round() as usize
+            let (from, width) = if self.is_receiving {
+                (self.cursor.saturating_sub(slack), 2 * slack + 1)
             } else {
-                // SEARCHING MODE: Wide search to find the first signal
-                (self.samples_per_bit() * 1.5).round() as usize
+                (self.cursor, search_width)
             };
-
-            let search_area_end = current_search_offset + search_window_size + samples_per_char;
-            if search_area_end > self.audio_buffer.len() {
-                break; // Not enough data to conduct a full search from our current position
+            if from + width + samples_per_char > self.audio_buffer.len() {
+                break; // wait for more audio
             }
 
-            let mut best_confidence = 0.0;
-            let mut best_byte = 0;
-            let mut best_frame_start_pos = 0;
-
-            for offset in 0..search_window_size {
-                let pos = current_search_offset + offset;
-                let frame_window = &self.audio_buffer[pos..(pos + samples_per_char)];
-                let (confidence, byte) = self.analyze_character_frame(frame_window);
-                if confidence > best_confidence {
-                    best_confidence = confidence;
-                    best_byte = byte;
-                    best_frame_start_pos = pos;
+            let expected = self.is_receiving.then_some(self.cursor);
+            match self.best_character(from, width, expected) {
+                Some(c) if c.confidence > self.config.confidence_threshold => {
+                    if !self.is_receiving {
+                        debug!("signal detected (confidence {:.2})", c.confidence);
+                        self.is_receiving = true;
+                        self.unconfirmed_lock = Some(c.start);
+                    }
+                    trace!("byte 0x{:02X} (confidence {:.2})", c.byte, c.confidence);
+                    let completed = self.frames.push(c.byte);
+                    if !completed.is_empty() {
+                        self.unconfirmed_lock = None;
+                    }
+                    payloads.extend(completed);
+                    self.cursor = c.start + samples_per_char;
                 }
-            }
-
-            if best_confidence > self.config.confidence_threshold {
-                if !self.is_receiving {
-                    warn!("--- SIGNAL DETECTED (Confidence: {:.2}) ---", best_confidence);
-                    self.is_receiving = true;
+                _ if self.is_receiving => {
+                    // Lost the character grid. Rescan in wide search mode: from just
+                    // after where the lock began if it never produced a frame (it may
+                    // have been noise hiding the real start), else from here.
+                    debug!("signal lost");
+                    self.is_receiving = false;
+                    self.frames.reset();
+                    self.cursor = match self.unconfirmed_lock.take() {
+                        Some(start) => start + self.bits_to_samples(1.0),
+                        None => from,
+                    };
                 }
-                info!("CHARACTER FOUND! Byte: 0x{:02X} ('{}'), Confidence: {:.2}", best_byte, if (best_byte as char).is_ascii_graphic() { best_byte as char } else { '.' }, best_confidence);
-                found_bytes.push(best_byte);
-
-                // The next search should start exactly one character's length after this one started.
-                current_search_offset = best_frame_start_pos + samples_per_char;
-
-            } else {
-                // No character found in this search window.
-                // We're done for this call to decode().
-                // First, drain the audio we just fruitlessly searched.
-                let drain_end = (current_search_offset + search_window_size).min(self.audio_buffer.len());
-                self.audio_buffer.drain(..drain_end);
-                break;
+                _ => self.cursor = from + width,
             }
         }
 
-        // If we found at least one character, we must drain the buffer up to where the next character should start.
-        if current_search_offset > 0 {
-             self.audio_buffer.drain(..current_search_offset);
+        // Drop audio that no future search can reach.
+        let keep_from = match (self.is_receiving, self.unconfirmed_lock) {
+            (true, Some(start)) => start.min(self.cursor.saturating_sub(slack)),
+            (true, None) => self.cursor.saturating_sub(slack),
+            (false, _) => self.cursor,
+        };
+        let consumed = keep_from.min(self.audio_buffer.len());
+        self.audio_buffer.drain(..consumed);
+        self.cursor -= consumed;
+        if let Some(start) = &mut self.unconfirmed_lock {
+            *start -= consumed;
         }
 
-        Ok(if found_bytes.is_empty() { None } else { Some(found_bytes) })
+        payloads
     }
 
     fn reset_state(&mut self) {
         if self.is_receiving {
-            warn!("--- SIGNAL LOST (Timeout) ---");
-            self.is_receiving = false;
+            debug!("signal reset");
         }
+        self.is_receiving = false;
+        self.unconfirmed_lock = None;
+        self.frames.reset();
     }
 }

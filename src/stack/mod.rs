@@ -1,4 +1,4 @@
-// src/stack/mod.rs
+//! Protocol stack: the data-link codec and generic layer containers.
 
 use bytes::Bytes;
 
@@ -153,59 +153,3 @@ define_layer_struct! {
     /// Represents a data link layer frame.
     Frame { header: MacAddress, network_pdu: Vec<Packet> },
 }
-
-// Trait for converting a structure to and from bytes
-pub trait ToBytes {
-    /// Converts the structure to a byte representation
-    fn to_bytes(&self) -> Vec<u8>;
-
-    /// Converts the structure to a byte representation
-    /// and writes it to the provided buffer
-    fn try_to_bytes(&self, buffer: &mut [u8]) -> Result<usize, std::io::Error> {
-        let bytes = self.to_bytes();
-        let len = bytes.len();
-        buffer[..len].copy_from_slice(&bytes);
-        Ok(len)
-    }
-}
-
-/// Trait for getting size information about a network layer structure
-pub trait LayerSize {
-    fn payload_size(&self) -> usize;
-    fn total_size(&self) -> usize {
-        // get size of the self...
-        self.payload_size();
-        todo!("Implement a correct total size calculation")
-    }
-}
-
-pub trait LayerBuilder {
-    type Output; // define the output type of the builder!
-    // this means that the build method will return a value of this type
-    fn build(&self) -> Self::Output;
-}
-
-// todo: Implement the following modules
-
-// Flow control modules (commented for future implementation)
-// mod flow_control;
-// -> flow-control
-//     - sliding-window
-//     - congestion-control
-//     - rate-control
-// - stop-and-wait
-// - go-back-n
-// - selective-repeat
-
-// Error handling modules (commented for future implementation)
-// mod error_handling;
-// -> error-control
-//     - crc
-//     - hamming
-//     - reed-solomon
-//     - convolutional-coding
-//     - turbo-coding
-//     - ldpc
-//     - polar
-//     - fountain
-//     - etc...

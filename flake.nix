@@ -32,7 +32,7 @@
       # The default Rust toolchain provided by the rust-overlay.
       # You can easily change "stable" to "nightly" or a specific version.
       rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-        extensions = [ "rust-src" ]; # rust-src is required for rust-analyzer
+        extensions = [ "rust-src" "llvm-tools-preview" ]; # rust-src: rust-analyzer; llvm-tools: cargo-llvm-cov
       };
 
       # A helper library for fast, cached Rust builds.
@@ -54,6 +54,13 @@
             pkg-config # Often needed for -sys crates
             openssl    # A very common dependency for web projects
             alsa-lib
+
+            # just harness (justfile + scripts/)
+            just
+            nushell
+            gum
+            fzf
+            cargo-llvm-cov
           ];
 
           # This environment variable is required by rust-analyzer.
