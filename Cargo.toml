@@ -26,4 +26,4 @@ opt-level = 3
 [dependencies]
 dtp = "0.1.0"       # protocol layers (framing, fragments, ARQ)
 dev_utils = "0.1.4" # logging + terminal formatting
-cpal = "0.18.2"     # audio input/output
+cpal = { version = "0.18.2", features = ["pulseaudio"] } # audio I/O (pulseaudio: pure Rust, also PipeWire)

@@ -67,57 +67,74 @@ pub fn device_name(device: &cpal::Device) -> String {
         .unwrap_or_default()
 }
 
-pub fn list_audio_devices() -> Result<(), Box<dyn Error>> {
+/// The usable input or output devices, with the system default first.
+///
+/// With a sound server (PipeWire or PulseAudio) these are the devices it
+/// reports. Bare ALSA instead lists every *route* to a card (`hw`, `front`,
+/// `dmix`, `null`, ...), so only the default and one route per physical device
+/// are kept. Devices sonar cannot use (see [`stream_config`]) are left out.
+pub fn devices(input: bool) -> Result<Vec<cpal::Device>, Box<dyn Error>> {
     let host = cpal::default_host();
-
-    println!("Input devices:");
-    let input_devices = host.input_devices()?;
-    for (i, device) in input_devices.enumerate() {
-        println!("{}: {}", i, device_name(&device));
-    }
-
-    println!("Output devices:");
-    let output_devices = host.output_devices()?;
-    for (i, device) in output_devices.enumerate() {
-        println!("{}: {}", i, device_name(&device));
-    }
-
-    Ok(())
+    let default = if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    };
+    let default_id = default.as_ref().and_then(|d| d.id().ok());
+    let others = host.devices()?.filter(|d| {
+        d.id()
+            .is_ok_and(|id| Some(&id) != default_id.as_ref() && is_physical(&id.to_string()))
+    });
+    Ok(default
+        .into_iter()
+        .chain(others)
+        .filter(|d| stream_config(d, input, None).is_ok())
+        .collect())
 }
 
+/// Whether a cpal device id is a device rather than one of ALSA's alias routes.
+/// cpal names each physical ALSA device once as `plughw:CARD=<number>,DEV=<number>`.
+fn is_physical(id: &str) -> bool {
+    id.strip_prefix("alsa:").is_none_or(|pcm| {
+        pcm.strip_prefix("plughw:CARD=")
+            .is_some_and(|card| card.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Lists the [`devices`] and asks for one; just pressing Enter picks `0`, the
+/// system default.
 pub fn select_device(input: bool) -> Result<cpal::Device, Box<dyn Error>> {
-    let host = cpal::default_host();
-    let devices = if input {
-        host.input_devices()?
-    } else {
-        host.output_devices()?
-    };
+    let kind = if input { "input" } else { "output" };
+    let mut devices = devices(input)?;
+    if devices.is_empty() {
+        return Err(format!("no usable {kind} device found").into());
+    }
 
     println!(
         "\n{}",
-        format!(
-            "Available {} Devices:",
-            if input { "Input" } else { "Output" }
-        )
-        .color(BLUE)
-        .style(Style::Bold)
+        format!("Available {kind} devices:")
+            .color(BLUE)
+            .style(Style::Bold)
     );
-
-    let device_list: Vec<_> = devices.collect();
-    for (idx, device) in device_list.iter().enumerate() {
+    for (i, device) in devices.iter().enumerate() {
         println!(
             "{}. {}",
-            idx.to_string().color(GREEN),
+            i.to_string().color(GREEN),
             device_name(device).color(WHITE)
         );
     }
 
     loop {
-        let choice = read_input::<usize>(Some("Select device number: "))?;
-        if choice < device_list.len() {
-            return Ok(device_list[choice].clone());
+        let choice = read_input::<String>(Some("Select device number [0]: "))?;
+        let index = if choice.is_empty() {
+            Ok(0)
+        } else {
+            choice.parse()
+        };
+        match index {
+            Ok(i) if i < devices.len() => return Ok(devices.swap_remove(i)),
+            _ => println!("Invalid selection. Try again."),
         }
-        println!("Invalid selection. Try again.");
     }
 }
 
@@ -187,4 +204,23 @@ pub fn format_signal_value(value: f32) -> String {
         .color(interpolate_color(value, 0.0, 0.1))
         .style(Style::Bold)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_physical;
+
+    #[test]
+    fn alsa_aliases_are_not_physical_devices() {
+        for id in [
+            "alsa:null",
+            "alsa:pipewire",
+            "alsa:hw:CARD=2,DEV=0",
+            "alsa:plughw:CARD=Generic_1,DEV=0",
+        ] {
+            assert!(!is_physical(id), "{id}");
+        }
+        assert!(is_physical("alsa:plughw:CARD=2,DEV=0"));
+        assert!(is_physical("pulseaudio:alsa_input.pci-0000_65_00.6"));
+    }
 }
