@@ -2,47 +2,72 @@
 //!
 //! Data transfer over sound: speakers and microphones as a modem.
 //!
-//! Sonar is the **physical layer** of a [`dtp`] stack, which it re-exports:
+//! ```
+//! use sonar::prelude::*;
 //!
-//! - [`modem`]: bits ⇄ audio samples ([`modem::FSK`], [`modem::BPSK`]).
-//! - [`phy`]: bytes ⇄ audio as async-serial characters, with a receiver that
-//!   finds and tracks the signal ([`phy::SonarPhy`], a [`dtp::PhysicalLayer`]).
-//! - [`audio`]: playback/capture through `cpal`, and a terminal signal meter.
+//! // `Simulated` needs no hardware; `Sound` uses real speakers and microphones.
+//! let mut link = Link::new(Simulated::new(Fsk::default()));
+//! link.send("hello")?;
+//! assert_eq!(link.receive()?[0].text(), "hello");
+//! # Ok::<(), sonar::Error>(())
+//! ```
 //!
-//! Framing, fragmentation and reliable delivery come from [`dtp`].
-//! [`AcousticLink`] is the usual pairing: CRC-checked frames over sound.
+//! Every part is a trait, so any of them can be swapped or written by you:
+//!
+//! | part             | trait              | included                                      |
+//! | ---------------- | ------------------ | --------------------------------------------- |
+//! | modulation       | [`modem::Modem`]   | [`modem::Fsk`], [`modem::Dbpsk`]              |
+//! | medium           | [`dtp::Medium`]    | [`Sound`], [`Simulated`], [`dtp::Loopback`]   |
+//! | error detection  | [`dtp::Check`]     | [`dtp::check`]                                |
+//! | error correction | [`dtp::Fec`]       | [`dtp::fec`]                                  |
+//!
+//! Sonar provides the acoustic half and re-exports [`dtp`], which provides the
+//! rest. Underneath, [`phy::SonarPhy`] converts bytes ⇄ audio without any I/O,
+//! and [`audio`] talks to the sound card.
+//!
+//! ## Your own modulation
 //!
 //! ```
-//! use sonar::modem::FSK;
-//! use sonar::phy::SonarPhyConfig;
+//! use sonar::prelude::*;
 //!
-//! let link = || sonar::acoustic_link(Box::new(FSK::default()), SonarPhyConfig::default());
-//! let audio = link().send(b"hello").unwrap(); // f32 samples at 48 kHz
-//! assert_eq!(link().receive(&audio), [&b"hello"[..]]);
+//! part! {
+//!     /// On-off keying: a tone for `1`, a quiet one for `0`.
+//!     Modem for Ook { tone: f32 = 2_400.0 };
+//!
+//!     fn modulate(&self, signal: Signal, symbols: &[u8]) -> Vec<f32> {
+//!         let step = signal.phase_step(self.tone);
+//!         symbols.iter().zip(signal.symbol_bounds())
+//!             .flat_map(|(&s, (start, end))| (start..end).map(move |n| {
+//!                 (n as f32 * step).sin() * if s == 1 { 1.0 } else { 0.2 }
+//!             }))
+//!             .collect()
+//!     }
+//!
+//!     fn detect(&self, _: Signal, samples: &[f32]) -> Symbol {
+//!         let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+//!         Symbol::strongest([0.1, power])
+//!     }
+//! }
+//!
+//! // Nothing to register: use it anywhere a modem goes.
+//! let link = Link::new(Sound::new(Ook::default()));
 //! ```
 
 pub mod audio;
 pub mod modem;
 pub mod phy;
+pub mod testing;
 
-pub use dtp;
+mod simulated;
+mod sound;
 
-use dtp::datalink::{FrameKind, Framer};
+pub use dtp::{self, Error, Result, crc, part, protocol};
+pub use simulated::Simulated;
+pub use sound::Sound;
 
-use crate::modem::ModemTrait;
-use crate::phy::{SonarPhy, SonarPhyConfig};
-
-/// Frame format used over sound: a 2-byte sync word, a length byte and a CRC
-/// ([`FrameKind::LengthPrefixed`]). The sync word makes noise much less likely
-/// to look like the start of a frame than a single flag byte would.
-pub const FRAME_KIND: FrameKind = FrameKind::LengthPrefixed;
-
-/// CRC-checked frames ([`dtp::datalink::Framer`]) over sound ([`SonarPhy`]).
-/// `send` takes a payload of up to [`dtp::datalink::MAX_PAYLOAD`] bytes and
-/// returns audio; `receive` takes audio and returns verified payloads.
-pub type AcousticLink = dtp::Link<Framer, SonarPhy>;
-
-/// Builds an [`AcousticLink`] on `modem`.
-pub fn acoustic_link(modem: Box<dyn ModemTrait>, config: SonarPhyConfig) -> AcousticLink {
-    dtp::Link::new(Framer::new(FRAME_KIND), SonarPhy::new(modem, config))
+/// Everything needed to build, use and extend a [`dtp::Link`] over sound.
+pub mod prelude {
+    pub use crate::modem::{Dbpsk, Fsk, Modem, Signal, Symbol};
+    pub use crate::{Simulated, Sound};
+    pub use dtp::prelude::*;
 }

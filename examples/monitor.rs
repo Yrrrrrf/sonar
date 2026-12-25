@@ -4,14 +4,14 @@
 //! cargo run --example monitor
 //! ```
 
-use std::error::Error;
 use std::thread;
 use std::time::Duration;
 
 use cpal::traits::StreamTrait;
 use sonar::audio::{self, capture::AudioCapture, signal::SignalMonitor};
+use sonar::prelude::Result;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<()> {
     let device = audio::select_device(true)?;
     let config = audio::stream_config(&device, true, Some(48_000))?;
     println!(

@@ -1,9 +1,9 @@
 // src/audio/capture.rs
 
-use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait};
+use dtp::Result;
 
 /// Records audio from an input device into a shared mono buffer.
 pub struct AudioCapture {
@@ -23,7 +23,7 @@ impl std::fmt::Debug for AudioCapture {
 
 impl AudioCapture {
     /// Uses the default input device at the default rate.
-    pub fn new() -> Result<Self, Box<dyn Error>> {
+    pub fn new() -> Result<Self> {
         let device = cpal::default_host()
             .default_input_device()
             .ok_or("no default input device available")?;
@@ -48,7 +48,7 @@ impl AudioCapture {
     /// recording stops when the stream is dropped.
     ///
     /// Multi-channel input is averaged down to mono.
-    pub fn start_listening(&self) -> Result<cpal::Stream, Box<dyn Error>> {
+    pub fn start_listening(&self) -> Result<cpal::Stream> {
         let samples = Arc::clone(&self.samples);
         let channels = usize::from(self.config.channels.max(1));
         let stream = self.device.build_input_stream(

@@ -5,12 +5,11 @@
 //! cargo run --example devices
 //! ```
 
-use std::error::Error;
-
 use dev_utils::format::{BLUE, Style, Stylize};
 use sonar::audio;
+use sonar::prelude::Result;
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<()> {
     println!("host: {:?}", cpal::default_host().id());
     for (input, title) in [(true, "Input devices"), (false, "Output devices")] {
         println!("\n{}", title.color(BLUE).style(Style::Bold));

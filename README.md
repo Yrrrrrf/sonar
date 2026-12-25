@@ -27,27 +27,73 @@ cargo install sonar
 
 ## Usage
 
-```rust
-use sonar::modem::FSK;
-use sonar::phy::SonarPhyConfig;
-
-let link = || sonar::acoustic_link(Box::new(FSK::default()), SonarPhyConfig::default());
-let audio = link().send(b"hello")?;              // f32 samples at 48 kHz
-assert_eq!(link().receive(&audio), [&b"hello"[..]]);
+```bash
+sonar            # listen
+sonar "hello"    # send, from another machine
 ```
 
-Sonar is the **physical layer** of a [dtp](https://github.com/Yrrrrrf/dtp) stack (re-exported
-as `sonar::dtp`): it turns bytes into UART-style characters over FSK (default: 300 baud,
-1200/2400 Hz) or differential BPSK, and finds and tracks them in incoming audio. Everything
-above that comes from dtp: `AcousticLink` is dtp's CRC-16 `Framer` (up to 255 bytes per frame)
-on top of `SonarPhy`, and dtp's `Fragmenter` and `StopAndWait` add larger messages and
-reliable delivery. Feed `receive` audio in chunks of any size; it returns only frames whose
-CRC matches.
+```rust
+use sonar::prelude::*;
+
+fn main() -> Result<()> {
+    let mut link = Link::new(Sound::new(Fsk::default())); // default devices, CRC-16
+    link.send("hello")?;
+    link.listen(|message| println!("{}", message.text()))
+}
+```
+
+Each call swaps one part. Both ends must use the same setup; `protocol!` gives one a name:
+
+```rust
+let sound = Sound::new(Fsk { mark: 3_000.0, ..Default::default() }).output("USB Speaker").volume(0.6);
+let link = Link::new(sound).check(Crc32).fec(Hamming74);
+
+protocol! {
+    /// Noisy rooms.
+    Rugged { over: Sound::new(Fsk::default()), check: Crc32, fec: Hamming74 }
+}
+let link = Rugged::open();
+```
+
+| Part             | Trait    | Included (default first)                 |
+| ---------------- | -------- | ---------------------------------------- |
+| Modulation       | `Modem`  | `Fsk`, `Dbpsk`                           |
+| Medium           | `Medium` | `Sound`, `Simulated`, `Loopback`         |
+| Error detection  | `Check`  | `Crc16`, `Crc8`, `Crc32`, `NoCheck`      |
+| Error correction | `Fec`    | `NoFec`, `Hamming74`, `Repetition`       |
+
+### Your own algorithm
+
+Implement the trait and use it; there is nothing to register. `part!` writes the struct, its
+`Default` and the `impl` header:
+
+```rust
+part! {
+    /// What it is good for.
+    Modem for MyModem { tone: f32 = 2_400.0 };
+
+    fn modulate(&self, signal: Signal, symbols: &[u8]) -> Vec<f32> { /* math */ }
+    fn detect(&self, signal: Signal, samples: &[f32]) -> Symbol { /* math */ }
+}
+
+let link = Link::new(Sound::new(MyModem::default()));
+sonar::testing::assert_modem(MyModem::default()); // one-line test
+```
+
+[`tests/custom.rs`](./tests/custom.rs) has a complete one, with two bits per symbol.
+
+### How it fits together
+
+Sonar is the acoustic half of a [dtp](https://github.com/Yrrrrrf/dtp) stack (re-exported as
+`sonar::dtp`), which provides the checks, corrections, framing and links.
 
 ```text
-dtp:   Fragmenter → StopAndWait → Framer (sync · len · payload · CRC)
-sonar:                            SonarPhy (start · 8 bits · stop) → FSK/BPSK → audio
+dtp:   Link → Framer (sync · len · payload · check, with error correction)
+sonar: Sound / Simulated → SonarPhy (start · data · stop) → Modem → audio
 ```
+
+A message holds up to 255 bytes and is sent once, without acknowledgement. dtp's `Fragmenter`
+and `StopAndWait` provide larger messages and retransmission, but are not wired into `Link` yet.
 
 > Development uses dtp from `../dtp` (path dependency); publishing sonar needs that dtp
 > version on crates.io first.
@@ -56,8 +102,9 @@ sonar:                            SonarPhy (start · 8 bits · stop) → FSK/BPS
 
 | Example    | What it does                                                         |
 | ---------- | -------------------------------------------------------------------- |
-| `simulate` | Offline channel with noise; no audio hardware needed                 |
-| `loopback` | Send/receive over real speakers and microphones (TX, RX, or both)    |
+| `chat`     | Send a message, or listen for them                                   |
+| `beacon`   | Send a numbered message on a fixed output every few seconds          |
+| `simulate` | Every modem over a noisy simulated room; no audio hardware needed    |
 | `monitor`  | Live input level meter                                               |
 | `devices`  | List audio devices and the stream config sonar would use             |
 

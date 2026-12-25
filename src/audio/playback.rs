@@ -1,9 +1,11 @@
 // src/audio/playback.rs
 
-use std::error::Error;
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use dtp::Result;
 
 /// Plays mono sample buffers on an output device.
 pub struct AudioPlayback {
@@ -22,7 +24,7 @@ impl std::fmt::Debug for AudioPlayback {
 
 impl AudioPlayback {
     /// Uses the default output device at the default rate.
-    pub fn new() -> Result<Self, Box<dyn Error>> {
+    pub fn new() -> Result<Self> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("no default output device available")?;
@@ -39,34 +41,53 @@ impl AudioPlayback {
         self.config.sample_rate
     }
 
-    /// Builds a stream that plays `samples` once, then silence. The samples
-    /// must be generated at [`Self::sample_rate`]. Call `play()` on the stream
-    /// and keep it alive for the duration of the audio.
-    pub fn transmit(&self, samples: &[f32]) -> Result<cpal::Stream, Box<dyn Error>> {
-        self.transmit_with_volume(samples, 1.0)
-    }
-
-    /// Like [`Self::transmit`], scaling every sample by `volume`.
-    pub fn transmit_with_volume(
-        &self,
-        samples: &[f32],
-        volume: f32,
-    ) -> Result<cpal::Stream, Box<dyn Error>> {
+    /// Plays `samples`, scaled by `volume`, and returns once they have been
+    /// heard. They must be generated at [`Self::sample_rate`].
+    pub fn play_to_end(&self, samples: &[f32], volume: f32) -> Result<()> {
         let channels = usize::from(self.config.channels.max(1));
-        let samples = Arc::new(samples.to_vec());
-        let mut clock = 0usize;
+        let rate = self.sample_rate() as f32;
+        let secs = samples.len() as f32 / rate;
+        let mut audio: Vec<f32> = samples.iter().map(|s| s * volume).collect();
+        // Trailing silence, so that stopping the stream never cuts the signal.
+        audio.resize(audio.len() + self.sample_rate() as usize / 10, 0.0);
+
+        let (done, finished) = mpsc::channel::<Result<Duration>>();
+        let failed = done.clone();
+        let mut clock = 0;
         let stream = self.device.build_output_stream(
             self.config,
-            move |data: &mut [f32], _: &_| {
+            move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                 for frame in data.chunks_mut(channels) {
-                    let value = samples.get(clock).map_or(0.0, |s| s * volume);
-                    frame.fill(value);
+                    frame.fill(audio.get(clock).copied().unwrap_or(0.0));
                     clock += 1;
                 }
+                if clock >= audio.len() {
+                    // What was just written is heard after the device's latency.
+                    let time = info.timestamp();
+                    let latency = time.playback.saturating_duration_since(time.callback);
+                    let written = (data.len() / channels) as f32 / rate;
+                    let _ = done.send(Ok(latency + Duration::from_secs_f32(written)));
+                }
             },
-            |err| eprintln!("output stream error: {err}"),
+            move |e| match e.kind() {
+                // The stream goes on after these.
+                cpal::ErrorKind::Xrun
+                | cpal::ErrorKind::RealtimeDenied
+                | cpal::ErrorKind::DeviceChanged => {
+                    eprintln!("output stream: {e}")
+                }
+                _ => {
+                    let _ = failed.send(Err(e.into()));
+                }
+            },
             None,
         )?;
-        Ok(stream)
+        stream.play()?;
+        let deadline = Duration::from_secs_f32(secs + 5.0);
+        let remaining = finished
+            .recv_timeout(deadline)
+            .map_err(|_| "the output device stopped playing")??;
+        thread::sleep(remaining);
+        Ok(())
     }
 }

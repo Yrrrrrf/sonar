@@ -164,9 +164,7 @@ dependencies = [
 
 [[package]]
 name = "dtp"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a427ff9741a32234cfd2e10320fb2fca9afb36335b3dbf084a4fa9c6c07d01ea"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "crc",

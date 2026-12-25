@@ -23,7 +23,12 @@ opt-level = 3
 [profile.test]
 opt-level = 3
 
+[[bin]]
+name = "sonar"
+path = "src/cli/main.rs"
+doc = false # same name as the library
+
 [dependencies]
-dtp = "0.1.0"       # protocol layers (framing, fragments, ARQ)
+dtp = { path = "../dtp", version = "0.2.0" } # the engine: checks, correction, framing, links
 dev_utils = "0.1.4" # logging + terminal formatting
 cpal = { version = "0.18.2", features = ["pulseaudio"] } # audio I/O (pulseaudio: pure Rust, also PipeWire)

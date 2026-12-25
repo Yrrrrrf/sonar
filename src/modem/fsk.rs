@@ -1,81 +1,59 @@
 use std::f32::consts::TAU;
 
-use super::{BAUD_RATE, ModemTrait, SAMPLE_RATE, bit_bounds};
+use super::{Modem, Signal, Symbol};
 
-/// Binary FSK (frequency-shift keying) modem.
-///
-/// A `1` (mark) is a tone at `freq_mark`, a `0` (space) a tone at
-/// `freq_space`. The phase is continuous across bit boundaries, which keeps the
-/// spectrum clean. Detection uses the Goertzel algorithm, so for best
-/// separation each tone should complete a whole number of cycles per bit.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FSK {
-    sample_rate: u32,
-    baud_rate: u32,
-    freq_space: f32,
-    freq_mark: f32,
-}
+crate::part! {
+    /// Binary FSK (frequency-shift keying): one tone for `0`, another for `1`.
+    /// Simple and robust over the air, so it is the usual choice.
+    ///
+    /// The phase is continuous across symbols, which keeps the spectrum clean.
+    /// For best separation, each tone should complete a whole number of cycles
+    /// per symbol.
+    Modem for Fsk {
+        /// Tone of a `0`, in Hz.
+        space: f32 = 1_200.0,
+        /// Tone of a `1`, in Hz.
+        mark: f32 = 2_400.0,
+    };
 
-impl Default for FSK {
-    /// 48 kHz, 300 baud, space 1200 Hz, mark 2400 Hz.
-    fn default() -> Self {
-        Self::new(SAMPLE_RATE, 1_200.0, 2_400.0, BAUD_RATE)
-    }
-}
-
-impl FSK {
-    pub fn new(sample_rate: u32, freq_space: f32, freq_mark: f32, baud_rate: u32) -> Self {
-        assert!(sample_rate > 0 && baud_rate > 0, "rates must be non-zero");
-        Self {
-            sample_rate,
-            baud_rate,
-            freq_space,
-            freq_mark,
-        }
-    }
-
-    /// Goertzel power of `target_freq` in `samples`.
-    fn goertzel(&self, samples: &[f32], target_freq: f32) -> f32 {
-        let omega = TAU * target_freq / self.sample_rate as f32;
-        let coeff = 2.0 * omega.cos();
-        let (mut s1, mut s2) = (0.0f32, 0.0f32);
-        for &sample in samples {
-            let s0 = sample + coeff * s1 - s2;
-            s2 = s1;
-            s1 = s0;
-        }
-        s1 * s1 + s2 * s2 - coeff * s1 * s2
-    }
-}
-
-impl ModemTrait for FSK {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    fn baud_rate(&self) -> u32 {
-        self.baud_rate
-    }
-
-    fn modulate(&self, bits: &[bool]) -> Vec<f32> {
-        let spb = self.samples_per_bit();
-        let mut signal = Vec::with_capacity((bits.len() as f32 * spb).ceil() as usize);
+    fn modulate(&self, signal: Signal, symbols: &[u8]) -> Vec<f32> {
+        let mut audio = Vec::new();
         let mut phase = 0.0f32;
-        for (&bit, (start, end)) in bits.iter().zip(bit_bounds(spb)) {
-            let freq = if bit { self.freq_mark } else { self.freq_space };
-            let step = TAU * freq / self.sample_rate as f32;
+        for (&symbol, (start, end)) in symbols.iter().zip(signal.symbol_bounds()) {
+            let step = signal.phase_step(if symbol == 1 { self.mark } else { self.space });
             for _ in start..end {
-                signal.push(phase.sin());
+                audio.push(phase.sin());
                 phase = (phase + step) % TAU;
             }
         }
-        signal
+        audio
     }
 
-    fn analyze_bit(&self, samples: &[f32]) -> (f32, f32) {
-        (
-            self.goertzel(samples, self.freq_mark),
-            self.goertzel(samples, self.freq_space),
-        )
+    fn detect(&self, signal: Signal, samples: &[f32]) -> Symbol {
+        Symbol::strongest([self.space, self.mark].map(|f| tone_power(samples, signal.phase_step(f))))
+    }
+}
+
+/// Goertzel algorithm: power of one tone in `samples`.
+fn tone_power(samples: &[f32], phase_step: f32) -> f32 {
+    let coeff = 2.0 * phase_step.cos();
+    let (s1, s2) = samples
+        .iter()
+        .fold((0.0f32, 0.0f32), |(s1, s2), &x| (x + coeff * s1 - s2, s1));
+    s1 * s1 + s2 * s2 - coeff * s1 * s2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::assert_modem;
+
+    #[test]
+    fn round_trips() {
+        assert_modem(Fsk::default());
+        assert_modem(Fsk {
+            space: 1_800.0,
+            mark: 3_000.0,
+        });
     }
 }

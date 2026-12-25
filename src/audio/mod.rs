@@ -1,11 +1,11 @@
 //! Audio I/O on top of `cpal`, plus terminal helpers for signal meters.
 
-use std::error::Error;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{SampleFormat, StreamConfig};
 use dev_utils::{format::*, read_input};
+use dtp::Result;
 
 pub mod capture;
 pub mod playback;
@@ -21,7 +21,7 @@ pub fn stream_config(
     device: &cpal::Device,
     input: bool,
     preferred_rate: Option<u32>,
-) -> Result<StreamConfig, Box<dyn Error>> {
+) -> Result<StreamConfig> {
     let ranges: Vec<_> = if input {
         device.supported_input_configs()?.collect()
     } else {
@@ -73,7 +73,7 @@ pub fn device_name(device: &cpal::Device) -> String {
 /// reports. Bare ALSA instead lists every *route* to a card (`hw`, `front`,
 /// `dmix`, `null`, ...), so only the default and one route per physical device
 /// are kept. Devices sonar cannot use (see [`stream_config`]) are left out.
-pub fn devices(input: bool) -> Result<Vec<cpal::Device>, Box<dyn Error>> {
+pub fn devices(input: bool) -> Result<Vec<cpal::Device>> {
     let host = cpal::default_host();
     let default = if input {
         host.default_input_device()
@@ -101,9 +101,29 @@ fn is_physical(id: &str) -> bool {
     })
 }
 
+/// The first of the [`devices`] whose name contains `name`, ignoring case.
+/// Without a name that is the system default; a name that matches nothing
+/// prints a warning and falls back to it.
+pub fn find_device(input: bool, name: Option<&str>) -> Result<cpal::Device> {
+    let kind = if input { "input" } else { "output" };
+    let mut devices = devices(input)?;
+    if devices.is_empty() {
+        return Err(format!("no usable {kind} device found").into());
+    }
+    let wanted = name.unwrap_or_default().to_lowercase();
+    let found = devices
+        .iter()
+        .position(|d| device_name(d).to_lowercase().contains(&wanted));
+    if found.is_none() {
+        let default = device_name(&devices[0]);
+        eprintln!("warning: no {kind} device matches {wanted:?}; using {default}");
+    }
+    Ok(devices.swap_remove(found.unwrap_or(0)))
+}
+
 /// Lists the [`devices`] and asks for one; just pressing Enter picks `0`, the
 /// system default.
-pub fn select_device(input: bool) -> Result<cpal::Device, Box<dyn Error>> {
+pub fn select_device(input: bool) -> Result<cpal::Device> {
     let kind = if input { "input" } else { "output" };
     let mut devices = devices(input)?;
     if devices.is_empty() {

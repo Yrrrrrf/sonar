@@ -1,130 +1,162 @@
-//! Modulation layer: turns bits into audio samples and measures bits in audio.
+//! Modulation: turns symbols into audio and recognises symbols in audio.
 //!
-//! A modem knows nothing about bytes or framing. It only maps a bit stream onto
-//! a waveform ([`ModemTrait::modulate`]) and, given one bit's worth of audio,
-//! reports how strongly each symbol is present ([`ModemTrait::analyze_bit`]).
-//! Character synchronisation lives in [`crate::phy`]; framing comes from [`dtp`].
+//! A [`Modem`] knows nothing about bytes or framing. To add one, create a file
+//! here (or in your own crate) and implement the trait, with
+//! [`part!`](crate::part) or by hand. [`crate::testing::assert_modem`] tests it.
+//!
+//! Finding and tracking the signal is the job of [`crate::phy`].
 
-pub mod bpsk;
-pub mod fsk;
+mod dbpsk;
+mod fsk;
 
-pub use bpsk::BPSK;
-pub use fsk::FSK;
+pub use dbpsk::Dbpsk;
+pub use fsk::Fsk;
 
-/// Default sample rate used by the modems' `Default` implementations.
-pub const SAMPLE_RATE: u32 = 48_000;
-/// Default symbol rate used by the modems' `Default` implementations.
-pub const BAUD_RATE: u32 = 300;
+/// The timing of an audio signal. The sound card decides the sample rate, so
+/// it is handed to the modem instead of being one of its parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signal {
+    /// Samples per second.
+    pub sample_rate: u32,
+    /// Symbols per second.
+    pub baud: u32,
+}
 
-/// A binary modem: one symbol per bit.
-pub trait ModemTrait: Send {
-    /// Sample rate (Hz) the modem generates and expects.
-    fn sample_rate(&self) -> u32;
+impl Default for Signal {
+    /// 48 kHz, 300 baud.
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            baud: 300,
+        }
+    }
+}
 
-    /// Symbol rate (bits per second).
-    fn baud_rate(&self) -> u32;
-
-    /// Exact (possibly fractional) number of samples per bit.
-    fn samples_per_bit(&self) -> f32 {
-        self.sample_rate() as f32 / self.baud_rate() as f32
+impl Signal {
+    /// Exact (possibly fractional) number of samples per symbol.
+    pub fn samples_per_symbol(&self) -> f32 {
+        self.sample_rate as f32 / self.baud as f32
     }
 
-    /// Coarsest offset (in samples) the receiver may step by while searching
-    /// for character alignment; it refines around the best coarse hit. Default:
-    /// an eighth of a bit.
-    fn search_step(&self) -> f32 {
-        self.samples_per_bit() / 8.0
+    /// Phase advance per sample, in radians, of a tone at `freq` Hz.
+    pub fn phase_step(&self, freq: f32) -> f32 {
+        std::f32::consts::TAU * freq / self.sample_rate as f32
     }
 
-    /// Encodes bits into audio samples in the range `[-1.0, 1.0]`.
-    ///
-    /// Bit `i` occupies samples `round(i * spb) .. round((i + 1) * spb)`, so a
-    /// fractional `samples_per_bit` never accumulates timing drift.
-    fn modulate(&self, bits: &[bool]) -> Vec<f32>;
+    /// `(start, end)` sample ranges of consecutive symbols, without end. Each
+    /// is rounded on its own, so fractional lengths never accumulate drift.
+    pub fn symbol_bounds(self) -> impl Iterator<Item = (usize, usize)> {
+        let at = move |i: usize| (i as f32 * self.samples_per_symbol()).round() as usize;
+        (0..).map(move |i| (at(i), at(i + 1)))
+    }
+}
 
-    /// Measures one bit's worth of audio.
-    ///
-    /// Returns `(mark, space)`: the evidence for a `1` and for a `0`. The bit is
-    /// `mark > space`; the ratio between them is a signal-quality estimate.
-    fn analyze_bit(&self, samples: &[f32]) -> (f32, f32);
+/// A symbol recognised in audio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Symbol {
+    /// Which symbol: below `2^bits_per_symbol`.
+    pub value: u8,
+    /// Evidence for `value`.
+    pub signal: f32,
+    /// Evidence against it, in the same unit. Equal to `signal` when no
+    /// decision was possible.
+    pub noise: f32,
+}
 
-    /// Naive demodulation: slices the samples on the ideal bit grid starting at
-    /// sample 0. Useful for tests; real receivers should use
-    /// [`crate::phy::SonarPhy`], which searches for alignment.
-    fn demodulate(&self, samples: &[f32]) -> Vec<bool> {
-        bit_bounds(self.samples_per_bit())
-            .take_while(|&(_, end)| end <= samples.len())
-            .map(|(start, end)| {
-                let (mark, space) = self.analyze_bit(&samples[start..end]);
-                mark > space
+impl Symbol {
+    /// Picks the strongest candidate, where `energies[v]` is the evidence for
+    /// symbol `v`; the runner-up is the noise.
+    pub fn strongest(energies: impl IntoIterator<Item = f32>) -> Self {
+        let start = Self {
+            value: 0,
+            signal: 0.0,
+            noise: 0.0,
+        };
+        energies
+            .into_iter()
+            .zip(0u8..)
+            .fold(start, |best, (energy, value)| {
+                if energy > best.signal {
+                    Self {
+                        value,
+                        signal: energy,
+                        noise: best.signal,
+                    }
+                } else {
+                    Self {
+                        noise: best.noise.max(energy),
+                        ..best
+                    }
+                }
             })
-            .collect()
+    }
+
+    /// Ratio of evidence for and against (1 = no decision).
+    pub fn confidence(&self) -> f32 {
+        self.signal / (self.noise + f32::EPSILON)
     }
 }
 
-/// Infinite iterator over `(start, end)` sample ranges of consecutive bits.
-pub fn bit_bounds(samples_per_bit: f32) -> impl Iterator<Item = (usize, usize)> {
-    (0usize..).map(move |i| {
-        let start = (i as f32 * samples_per_bit).round() as usize;
-        let end = ((i + 1) as f32 * samples_per_bit).round() as usize;
-        (start, end)
-    })
+/// A modulation scheme.
+pub trait Modem {
+    /// Bits each symbol carries, 1 to 8: there are `2^bits` symbols.
+    fn bits_per_symbol(&self) -> usize {
+        1
+    }
+
+    /// Audio in `[-1.0, 1.0]` for `symbols`, on [`Signal::symbol_bounds`].
+    fn modulate(&self, signal: Signal, symbols: &[u8]) -> Vec<f32>;
+
+    /// The symbol in `samples`, which span one symbol.
+    fn detect(&self, signal: Signal, samples: &[f32]) -> Symbol;
+
+    /// Coarsest offset (in samples) the receiver may step by while hunting for
+    /// a signal; it refines around the best hit. Default: 1/8 symbol.
+    fn search_step(&self, signal: Signal) -> f32 {
+        signal.samples_per_symbol() / 8.0
+    }
 }
 
-/// Expands bytes into bits, least significant bit first (UART order).
-pub fn bytes_to_bits(bytes: &[u8]) -> Vec<bool> {
-    bytes
-        .iter()
-        .flat_map(|&b| (0..8).map(move |i| (b >> i) & 1 == 1))
-        .collect()
+/// Lets borrowed, shared and boxed (`Box<dyn Modem>`) modems be modems.
+macro_rules! forward_modem {
+    ($($pointer:ty),*) => {$(
+        impl<T: Modem + ?Sized> Modem for $pointer {
+            fn bits_per_symbol(&self) -> usize {
+                (**self).bits_per_symbol()
+            }
+            fn modulate(&self, signal: Signal, symbols: &[u8]) -> Vec<f32> {
+                (**self).modulate(signal, symbols)
+            }
+            fn detect(&self, signal: Signal, samples: &[f32]) -> Symbol {
+                (**self).detect(signal, samples)
+            }
+            fn search_step(&self, signal: Signal) -> f32 {
+                (**self).search_step(signal)
+            }
+        }
+    )*};
 }
-
-/// Packs bits (least significant bit first) back into bytes. Trailing bits that
-/// do not fill a whole byte are ignored.
-pub fn bits_to_bytes(bits: &[bool]) -> Vec<u8> {
-    bits.as_chunks::<8>()
-        .0
-        .iter()
-        .map(|chunk| {
-            chunk
-                .iter()
-                .enumerate()
-                .fold(0u8, |acc, (i, &bit)| acc | (u8::from(bit) << i))
-        })
-        .collect()
-}
+forward_modem!(&T, Box<T>, std::sync::Arc<T>);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn bit_packing_round_trips() {
-        let data = [0x00, 0xFF, 0xA5, 0x01, 0x80];
-        let bits = bytes_to_bits(&data);
-        assert_eq!(bits.len(), 40);
-        assert!(bits[16] && !bits[17]); // 0xA5 = 1010_0101, LSB first
-        assert_eq!(bits_to_bytes(&bits), data);
-    }
-
-    #[test]
-    fn bit_bounds_do_not_drift() {
-        // 44_100 / 1_200 = 36.75 samples per bit.
-        let (_, end) = bit_bounds(36.75).nth(399).unwrap();
+    fn symbol_bounds_do_not_drift() {
+        // 44_100 / 1_200 = 36.75 samples per symbol.
+        let signal = Signal {
+            sample_rate: 44_100,
+            baud: 1_200,
+        };
+        let (_, end) = signal.symbol_bounds().nth(399).unwrap();
         assert_eq!(end, 14_700); // exactly 400 * 36.75
     }
 
     #[test]
-    fn modems_round_trip_on_the_bit_grid() {
-        let bits = bytes_to_bits(b"sonar");
-        let modems: [Box<dyn ModemTrait>; 3] = [
-            Box::new(FSK::default()),
-            Box::new(FSK::new(44_100, 1_200.0, 2_400.0, 1_200)),
-            Box::new(BPSK::default()),
-        ];
-        for modem in modems {
-            let signal = modem.modulate(&bits);
-            assert_eq!(modem.demodulate(&signal), bits);
-        }
+    fn strongest_symbol_wins() {
+        let s = Symbol::strongest([1.0, 5.0, 2.0]);
+        assert_eq!((s.value, s.signal, s.noise), (1, 5.0, 2.0));
+        assert!(Symbol::strongest([3.0, 3.0]).confidence() <= 1.0);
     }
 }
